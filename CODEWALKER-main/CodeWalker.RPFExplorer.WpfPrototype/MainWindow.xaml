@@ -59,6 +59,8 @@
                                 <MenuItem Header="Выход" Click="Close_Click"/>
                             </MenuItem>
                             <MenuItem Header="_Инструменты" Style="{StaticResource ExplorerTopMenuItem}">
+                                <MenuItem Header="AI Ассистент (Gemini / MCP)" InputGestureText="Ctrl+Shift+A" Click="ToggleAiPanel_Click"/>
+                                <Separator/>
                                 <MenuItem Header="Редактор текстур (DDS / Карты)…" Click="TextureLab_Click"/>
                                 <MenuItem Header="Конвертер GIF ↔ Спрайт-лист…" Click="SpriteSheet_Click"/>
                                 <MenuItem Header="Проводник аудио…" Click="AudioExplorer_Click"/>
@@ -180,6 +182,10 @@
                                 </Canvas>
                             </Viewbox>
                         </ToggleButton>
+                        <ToggleButton x:Name="AiToggleButton" Style="{StaticResource TogglePillButton}" Height="28" Padding="9,0" Margin="6,0,0,0"
+                                      Click="ToggleAiPanel_Click" ToolTip="Открыть или скрыть панель AI Ассистента (Gemini / MCP) · Ctrl+Shift+A">
+                            <TextBlock Text="✦ AI" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        </ToggleButton>
                     </StackPanel>
                 </Grid>
             </Border>
@@ -192,6 +198,8 @@
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition x:Name="InspectorSplitterColumn" Width="0"/>
                     <ColumnDefinition x:Name="InspectorColumn" Width="0" MaxWidth="0"/>
+                    <ColumnDefinition x:Name="AiPanelSplitterColumn" Width="0"/>
+                    <ColumnDefinition x:Name="AiPanelColumn" Width="0" MaxWidth="0"/>
                 </Grid.ColumnDefinitions>
 
                 <Border Grid.Column="0" Background="{DynamicResource Panel}">
@@ -709,6 +717,10 @@
                         <Button x:Name="InspectorToggleButton" Visibility="Collapsed"/>
                     </StackPanel>
                 </Border>
+                <GridSplitter x:Name="AiPanelSplitter" Grid.Column="5" Width="3" HorizontalAlignment="Stretch"
+                              Background="{DynamicResource Border}" ResizeDirection="Columns" ResizeBehavior="PreviousAndNext"
+                              Cursor="SizeWE" Visibility="Collapsed"/>
+                <local:AiAssistantPanel x:Name="AiPanel" Grid.Column="6" Visibility="Collapsed"/>
             </Grid>
 
             <!-- 05. CLEAN STATUS BAR -->

@@ -142,6 +142,7 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
             physicalPollTimer.Tick += PhysicalPollTimer_Tick;
             Activated += MainWindow_Activated;
             StatusText.Text = "Поиск папки GTA V…";
+            InitializeAiIntegration();
             Loaded += MainWindow_Loaded;
         }
 
@@ -7372,6 +7373,12 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
 
         private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
         {
+            if (e.Key == Key.A && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
+            {
+                SetAiPanelVisible(!aiPanelVisible);
+                e.Handled = true;
+                return;
+            }
             if (e.Key == Key.BrowserBack) { TriggerMouseBack(); e.Handled = true; return; }
             if (e.Key == Key.BrowserForward) { TriggerMouseForward(); e.Handled = true; return; }
             var editingText = Keyboard.FocusedElement is TextBox;
@@ -7621,6 +7628,7 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
             ClearSearchTabs();
             CancelAndDisposeAsync(ref localFilterCancellation);
             CancelCurrentOperation();
+            DisposeAiIntegration();
             backend.Dispose();
             base.OnClosed(e);
         }
