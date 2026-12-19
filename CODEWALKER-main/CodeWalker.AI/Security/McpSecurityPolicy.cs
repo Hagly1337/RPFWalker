@@ -1,0 +1,438 @@
+// CodeWalker.AI/Security/McpSecurityPolicy.cs
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace CodeWalker.AI.Security
+{
+    public enum ToolAccessLevel
+    {
+        ReadOnly = 0,
+        UiAction = 1,
+        WriteArchive = 2,
+        RepairArchive = 3
+    }
+
+    public enum ConfirmationStatus
+    {
+        Pending,
+        Approved,
+        Rejected,
+        Applied,
+        Expired,
+        Failed
+    }
+
+    public sealed class PendingOperationPlan
+    {
+        public string PlanId { get; init; } = Guid.NewGuid().ToString("N");
+        public string OperationType { get; init; } = string.Empty;
+        public string ArchivePath { get; init; } = string.Empty;
+        public string Summary { get; init; } = string.Empty;
+        public List<string> AffectedEntries { get; init; } = new List<string>();
+        public List<PlannedChangeItem> Changes { get; init; } = new List<PlannedChangeItem>();
+        public string BackupPath { get; set; } = string.Empty;
+        public string BackupSha256 { get; set; } = string.Empty;
+        public bool BackupCreated { get; set; }
+        public DateTime CreatedUtc { get; init; } = DateTime.UtcNow;
+        public DateTime ExpiresUtc { get; init; } = DateTime.UtcNow.AddMinutes(30);
+        public ConfirmationStatus Status { get; set; } = ConfirmationStatus.Pending;
+        public string ApprovedBy { get; set; }
+        public DateTime? ConfirmedUtc { get; set; }
+        public string ExecutionResult { get; set; }
+    }
+
+    public sealed class PlannedChangeItem
+    {
+        public string Action { get; init; } = string.Empty; // add, replace, delete, mkdir, rename, defrag, archive_fix
+        public string TargetEntryPath { get; init; } = string.Empty;
+        public string SourceLocalPath { get; init; } = string.Empty;
+        public string NewName { get; init; } = string.Empty;
+        public long SourceSizeBytes { get; init; }
+        public string Notes { get; init; } = string.Empty;
+    }
+
+    public sealed class McpSecurityPolicy
+    {
+        private readonly object sync = new object();
+        private readonly HashSet<string> allowedRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        public bool ReadOnlyMode { get; set; } = true;
+        public bool RequireLocalAuthToken { get; set; } = false;
+        public string LocalAuthToken { get; set; }
+        public long MaxInspectionFileBytes { get; set; } = 128L * 1024 * 1024;
+        public long MaxExtractBytes { get; set; } = 256L * 1024 * 1024;
+        public int MaxExtractFileCount { get; set; } = 500;
+        public int MaxSearchResults { get; set; } = 2000;
+        public int MaxEntriesPerListing { get; set; } = 5000;
+        public int DefaultToolTimeoutSeconds { get; set; } = 60;
+
+        public IReadOnlyCollection<string> AllowedRoots
+        {
+            get
+            {
+                lock (sync)
+                {
+                    return allowedRoots.ToArray();
+                }
+            }
+        }
+
+        public void AddAllowedRoot(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return;
+            var full = NormalizeDirectoryPath(path);
+            if (!string.IsNullOrEmpty(full))
+            {
+                lock (sync)
+                {
+                    allowedRoots.Add(full);
+                }
+            }
+        }
+
+        public void ClearAllowedRoots()
+        {
+            lock (sync)
+            {
+                allowedRoots.Clear();
+            }
+        }
+
+        public bool ValidateAuthToken(string suppliedToken)
+        {
+            if (!RequireLocalAuthToken) return true;
+            if (string.IsNullOrWhiteSpace(LocalAuthToken) || string.IsNullOrWhiteSpace(suppliedToken)) return false;
+            var expected = Encoding.UTF8.GetBytes(LocalAuthToken);
+            var actual = Encoding.UTF8.GetBytes(suppliedToken);
+            return expected.Length == actual.Length && CryptographicOperations.FixedTimeEquals(expected, actual);
+        }
+
+        public void EnsureAccessAllowed(ToolAccessLevel level, string toolName)
+        {
+            if (level == ToolAccessLevel.ReadOnly || level == ToolAccessLevel.UiAction) return;
+            if (ReadOnlyMode)
+            {
+                throw new UnauthorizedAccessException(
+                    $"Tool '{toolName}' requires write/repair permission, but MCP server is in READ-ONLY mode. " +
+                    "Enable write mode and explicitly confirm the operation plan before modifying archives.");
+            }
+        }
+
+        /// <summary>
+        /// Hard safety guard: prevents modifying original GTA V game archives outside &lt;game_dir&gt;\mods\.
+        /// Detects the owning GTA V installation either from configuredGameDir or by walking ancestor folders
+        /// for GTA5_Enhanced.exe / GTA5.exe.
+        /// </summary>
+        public void EnsureModsOnlyWriteAllowed(string targetArchivePath, string configuredGameDir = null)
+        {
+            if (string.IsNullOrWhiteSpace(targetArchivePath))
+                throw new ArgumentException("Target archive path is required.");
+
+            var fullTarget = Path.GetFullPath(targetArchivePath.Trim());
+            var gameRoot = FindOwningGtaGameDirectory(fullTarget, configuredGameDir);
+            if (string.IsNullOrEmpty(gameRoot))
+                return; // Standalone/external archive outside any GTA V installation
+
+            var modsRoot = NormalizeDirectoryPath(Path.Combine(gameRoot, "mods"));
+            if (!IsInsideDirectory(fullTarget, modsRoot))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Modifying original GTA V game archive '{fullTarget}' is blocked. " +
+                    $"Only archives inside '{modsRoot}' may be modified. " +
+                    "Use mods_prepare_archive to copy the archive into mods\\ first.");
+            }
+        }
+
+        public static string FindOwningGtaGameDirectory(string fullPath, string configuredGameDir = null)
+        {
+            if (!string.IsNullOrWhiteSpace(configuredGameDir) && Directory.Exists(configuredGameDir))
+            {
+                var normGame = NormalizeDirectoryPath(configuredGameDir);
+                if (IsInsideDirectory(fullPath, normGame) &&
+                    (File.Exists(Path.Combine(normGame, "GTA5_Enhanced.exe")) || File.Exists(Path.Combine(normGame, "GTA5.exe"))))
+                {
+                    return normGame;
+                }
+            }
+
+            try
+            {
+                var dir = Directory.Exists(fullPath)
+                    ? new DirectoryInfo(fullPath)
+                    : new FileInfo(fullPath).Directory;
+                while (dir != null)
+                {
+                    if (File.Exists(Path.Combine(dir.FullName, "GTA5_Enhanced.exe")) ||
+                        File.Exists(Path.Combine(dir.FullName, "GTA5.exe")))
+                    {
+                        return NormalizeDirectoryPath(dir.FullName);
+                    }
+                    dir = dir.Parent;
+                }
+            }
+            catch { }
+
+            return null;
+        }
+
+        public static bool IsInsideDirectory(string fullPath, string directoryPath)
+        {
+            if (string.IsNullOrWhiteSpace(fullPath) || string.IsNullOrWhiteSpace(directoryPath))
+                return false;
+            var normDir = NormalizeDirectoryPath(directoryPath);
+            var normPath = Path.GetFullPath(fullPath);
+            return normPath.StartsWith(normDir, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Resolves and validates a host filesystem path against path traversal, alternate data streams,
+        /// device paths, and configured allowed root directories.
+        /// </summary>
+        public string ValidateFileSystemPath(string rawPath, bool mustExist = false, bool expectDirectory = false)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath))
+                throw new ArgumentException("Path must not be empty.");
+
+            var trimmed = rawPath.Trim();
+            if (trimmed.IndexOf('\0') >= 0)
+                throw new ArgumentException("Path contains null character.");
+
+            if (trimmed.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+                trimmed.StartsWith(@"\\.\", StringComparison.Ordinal))
+                throw new UnauthorizedAccessException("Raw device paths are not permitted.");
+
+            // Reject NTFS alternate data streams (colon outside drive prefix C:\)
+            var colonSearchStart = trimmed.Length >= 2 && char.IsLetter(trimmed[0]) && trimmed[1] == ':' ? 2 : 0;
+            if (trimmed.IndexOf(':', colonSearchStart) >= 0)
+                throw new UnauthorizedAccessException("Alternate data streams are not permitted.");
+
+            // Reject raw traversal segments before normalization
+            var rawSegments = trimmed.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+            if (rawSegments.Any(s => s == ".."))
+                throw new UnauthorizedAccessException("Path traversal ('..') is not permitted.");
+
+            string fullPath;
+            try
+            {
+                fullPath = Path.GetFullPath(trimmed);
+            }
+            catch (Exception ex)
+            {
+                throw new ArgumentException("Invalid path format: " + ex.Message, ex);
+            }
+
+            IReadOnlyCollection<string> roots;
+            lock (sync)
+            {
+                roots = allowedRoots.Count > 0 ? allowedRoots.ToArray() : Array.Empty<string>();
+            }
+
+            if (roots.Count > 0)
+            {
+                var insideAllowed = roots.Any(root => IsPathUnderRoot(fullPath, root));
+                if (!insideAllowed)
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Path '{fullPath}' is outside the allowed filesystem roots.");
+                }
+            }
+
+            if (mustExist)
+            {
+                if (expectDirectory)
+                {
+                    if (!Directory.Exists(fullPath))
+                        throw new DirectoryNotFoundException("Directory not found: " + fullPath);
+                }
+                else
+                {
+                    if (!File.Exists(fullPath) && !Directory.Exists(fullPath))
+                        throw new FileNotFoundException("Path not found: " + fullPath, fullPath);
+                }
+            }
+
+            return fullPath;
+        }
+
+        /// <summary>
+        /// Validates an archive-internal relative entry path against traversal or invalid characters.
+        /// </summary>
+        public static string ValidateArchiveEntryPath(string entryPath, bool allowEmpty = false)
+        {
+            if (string.IsNullOrWhiteSpace(entryPath))
+            {
+                if (allowEmpty) return string.Empty;
+                throw new ArgumentException("Archive entry path must not be empty.");
+            }
+
+            var cleaned = entryPath.Trim().Replace('/', '\\');
+            if (cleaned.IndexOf('\0') >= 0)
+                throw new ArgumentException("Archive entry path contains null character.");
+
+            if (Path.IsPathRooted(cleaned) || cleaned.StartsWith(@"\\", StringComparison.Ordinal))
+                throw new UnauthorizedAccessException("Archive entry path must be relative to archive root.");
+
+            var segments = cleaned.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+            foreach (var seg in segments)
+            {
+                if (seg == "." || seg == "..")
+                    throw new UnauthorizedAccessException("Archive entry path cannot contain '.' or '..' segments.");
+                if (seg.IndexOfAny(new[] { ':', '*', '?', '"', '<', '>', '|' }) >= 0)
+                    throw new ArgumentException("Archive entry path contains invalid character in segment: " + seg);
+            }
+
+            return string.Join("\\", segments);
+        }
+
+        public static string CombineSafeOutputPath(string outputDir, string relativePath)
+        {
+            var fullRoot = Path.GetFullPath(outputDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var safeRel = ValidateArchiveEntryPath(relativePath, allowEmpty: false);
+            var combined = Path.GetFullPath(Path.Combine(fullRoot, safeRel));
+            if (!IsPathUnderRoot(combined, fullRoot))
+                throw new UnauthorizedAccessException("Output path escapes target extraction directory.");
+            return combined;
+        }
+
+        public static bool IsPathUnderRoot(string candidateFullPath, string rootFullPath)
+        {
+            var cand = Path.GetFullPath(candidateFullPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var root = Path.GetFullPath(rootFullPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.Equals(cand, root, StringComparison.OrdinalIgnoreCase)) return true;
+            return cand.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string NormalizeDirectoryPath(string path)
+        {
+            try
+            {
+                return Path.GetFullPath(path.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        public static string GetOrCreateLocalTokenFile(string overrideDirectory = null)
+        {
+            var dir = !string.IsNullOrWhiteSpace(overrideDirectory)
+                ? overrideDirectory
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RPF Walker");
+            Directory.CreateDirectory(dir);
+            var tokenPath = Path.Combine(dir, "mcp-auth.token");
+            if (File.Exists(tokenPath))
+            {
+                var existing = File.ReadAllText(tokenPath).Trim();
+                if (existing.Length >= 32) return existing;
+            }
+
+            var bytes = RandomNumberGenerator.GetBytes(32);
+            var token = Convert.ToHexString(bytes).ToLowerInvariant();
+            File.WriteAllText(tokenPath, token, new UTF8Encoding(false));
+            return token;
+        }
+
+        public static string GetDefaultPipeName()
+        {
+            var user = Environment.UserName ?? "user";
+            var machine = Environment.MachineName ?? "local";
+            var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(machine + "|" + user))).Substring(0, 12).ToLowerInvariant();
+            return "rpfwalker-mcp-bridge-v1-" + hash;
+        }
+    }
+
+    public sealed class PendingConfirmationManager
+    {
+        private readonly ConcurrentDictionary<string, PendingOperationPlan> plans = new(StringComparer.OrdinalIgnoreCase);
+
+        public event Action<PendingOperationPlan> PlanChanged;
+
+        public PendingOperationPlan RegisterPlan(PendingOperationPlan plan)
+        {
+            if (plan == null) throw new ArgumentNullException(nameof(plan));
+            CleanupExpired();
+            plans[plan.PlanId] = plan;
+            PlanChanged?.Invoke(plan);
+            return plan;
+        }
+
+        public PendingOperationPlan GetPlan(string planId)
+        {
+            if (string.IsNullOrWhiteSpace(planId)) return null;
+            CleanupExpired();
+            return plans.TryGetValue(planId, out var plan) ? plan : null;
+        }
+
+        public IReadOnlyList<PendingOperationPlan> ListPlans(bool includeCompleted = true)
+        {
+            CleanupExpired();
+            var all = plans.Values.OrderByDescending(p => p.CreatedUtc).ToList();
+            return includeCompleted ? all : all.Where(p => p.Status == ConfirmationStatus.Pending || p.Status == ConfirmationStatus.Approved).ToList();
+        }
+
+        public PendingOperationPlan Approve(string planId, string approvedBy = "user")
+        {
+            var plan = GetPlan(planId) ?? throw new KeyNotFoundException("Operation plan not found: " + planId);
+            if (plan.Status == ConfirmationStatus.Expired)
+                throw new InvalidOperationException("Operation plan has expired. Create a new plan.");
+            if (plan.Status == ConfirmationStatus.Applied)
+                throw new InvalidOperationException("Operation plan was already applied.");
+            if (plan.Status == ConfirmationStatus.Rejected)
+                throw new InvalidOperationException("Operation plan was already rejected.");
+
+            plan.Status = ConfirmationStatus.Approved;
+            plan.ApprovedBy = string.IsNullOrWhiteSpace(approvedBy) ? "user" : approvedBy;
+            plan.ConfirmedUtc = DateTime.UtcNow;
+            PlanChanged?.Invoke(plan);
+            return plan;
+        }
+
+        public PendingOperationPlan Reject(string planId, string reason = "Rejected by user")
+        {
+            var plan = GetPlan(planId) ?? throw new KeyNotFoundException("Operation plan not found: " + planId);
+            plan.Status = ConfirmationStatus.Rejected;
+            plan.ExecutionResult = reason;
+            plan.ConfirmedUtc = DateTime.UtcNow;
+            PlanChanged?.Invoke(plan);
+            return plan;
+        }
+
+        public void MarkApplied(string planId, string resultSummary)
+        {
+            if (plans.TryGetValue(planId, out var plan))
+            {
+                plan.Status = ConfirmationStatus.Applied;
+                plan.ExecutionResult = resultSummary;
+                PlanChanged?.Invoke(plan);
+            }
+        }
+
+        public void MarkFailed(string planId, string error)
+        {
+            if (plans.TryGetValue(planId, out var plan))
+            {
+                plan.Status = ConfirmationStatus.Failed;
+                plan.ExecutionResult = error;
+                PlanChanged?.Invoke(plan);
+            }
+        }
+
+        private void CleanupExpired()
+        {
+            var now = DateTime.UtcNow;
+            foreach (var plan in plans.Values)
+            {
+                if ((plan.Status == ConfirmationStatus.Pending || plan.Status == ConfirmationStatus.Approved) && plan.ExpiresUtc < now)
+                {
+                    plan.Status = ConfirmationStatus.Expired;
+                }
+            }
+        }
+    }
+}

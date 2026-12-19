@@ -18,6 +18,8 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
         /// build from the executable present in <see cref="GtaPath"/>.
         /// </summary>
         public bool GtaGen9 { get; set; }
+        /// <summary>Optional custom path to blender.exe for Model Workshop integration.</summary>
+        public string BlenderPath { get; set; }
         public List<string> OpenRoots { get; set; } = new List<string>();
         public List<string> Favorites { get; set; } = new List<string>();
         public bool DefaultDlcPacksFavoriteAdded { get; set; }
