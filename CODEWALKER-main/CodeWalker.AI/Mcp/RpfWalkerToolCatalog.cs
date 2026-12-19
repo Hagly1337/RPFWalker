@@ -39,6 +39,20 @@ namespace CodeWalker.AI.Mcp
                 return workspace.ActiveArchivePath;
             }
 
+            // After an archive was already modified + validated, a GUI refresh failure (bridge busy, window closing,
+            // STDIO host lost the pipe) must not turn the successful write into a tool error that the AI then retries.
+            async Task<bool> TryRefreshGuiAsync(string archivePath, CancellationToken ct)
+            {
+                try
+                {
+                    return await bridge.RefreshArchiveInGuiAsync(archivePath, ct).ConfigureAwait(false);
+                }
+                catch (Exception) when (!ct.IsCancellationRequested)
+                {
+                    return false;
+                }
+            }
+
             // =========================================================================
             // PHASE 3: RPF EXPLORER TOOLS (13)
             // =========================================================================
@@ -489,12 +503,24 @@ namespace CodeWalker.AI.Mcp
                     var query = JsonArgs.GetString(args, "query");
                     var fmt = JsonArgs.GetString(args, "format");
                     var max = JsonArgs.GetInt(args, "max_results", 200);
-                    var all = await workspace.SearchFilesAsync(path, query, fmt, null, null, null, max * 3, ct).ConfigureAwait(false);
-                    var models = all.Matches
-                        .Where(m => m.Extension is ".ydr" or ".ydd" or ".yft")
-                        .Take(max)
-                        .ToList();
-                    return new { archivePath = all.ArchivePath, count = models.Count, models };
+                    // Search each model extension on its own: one generic search capped at max*3 entries of ANY type
+                    // (ytd/ymt/awc...) and filtered afterwards often returned 0 models in x64e.rpf-sized archives.
+                    var extensions = string.IsNullOrWhiteSpace(fmt)
+                        ? new[] { ".ydr", ".ydd", ".yft" }
+                        : new[] { fmt.StartsWith(".", StringComparison.Ordinal) ? fmt : "." + fmt };
+                    string archivePathOut = path;
+                    var models = new List<ArchiveEntryDto>();
+                    var truncated = false;
+                    foreach (var ext in extensions)
+                    {
+                        var part = await workspace.SearchFilesAsync(path, query, ext, null, null, null, max, ct).ConfigureAwait(false);
+                        archivePathOut = part.ArchivePath ?? archivePathOut;
+                        models.AddRange(part.Matches.Where(m => m.Extension is ".ydr" or ".ydd" or ".yft"));
+                        truncated |= part.Truncated || part.Matches.Count >= max;
+                    }
+                    truncated |= models.Count > max;
+                    var result = models.Take(max).ToList();
+                    return new { archivePath = archivePathOut, count = result.Count, truncated, models = result };
                 }
             });
 
@@ -718,7 +744,7 @@ namespace CodeWalker.AI.Mcp
                 {
                     var outPath = JsonArgs.GetString(args, "output_path");
                     if (!string.IsNullOrWhiteSpace(outPath))
-                        outPath = engine.Security.ValidateFileSystemPath(outPath, mustExist: false);
+                        outPath = engine.Security.ValidateOutputFilePath(outPath, ".png");
                     var w = Math.Clamp(JsonArgs.GetInt(args, "width", 1024), 256, 2048);
                     var h = Math.Clamp(JsonArgs.GetInt(args, "height", 1024), 256, 2048);
                     var b64 = JsonArgs.GetBool(args, "include_base64", false);
@@ -966,7 +992,7 @@ namespace CodeWalker.AI.Mcp
                 Handler = (args, _) =>
                 {
                     var planId = JsonArgs.RequireString(args, "plan_id");
-                    var approve = JsonArgs.GetBool(args, "approve", false);
+                    var approve = JsonArgs.RequireBool(args, "approve");
                     var by = JsonArgs.GetString(args, "confirmed_by", "user");
                     var updated = approve ? confirmations.Approve(planId, by) : confirmations.Reject(planId, "Rejected by " + by);
                     return Task.FromResult<object>(updated);
@@ -991,7 +1017,9 @@ namespace CodeWalker.AI.Mcp
                     var reencryptNg = JsonArgs.GetBool(args, "reencrypt_ng", false);
                     var (plan, validation, backup, finalEncryption, fixScanned, fixFixed) =
                         await workspace.ApplyConfirmedPlanAsync(planId, reencryptNg, ct).ConfigureAwait(false);
-                    var guiRefreshed = await bridge.RefreshArchiveInGuiAsync(plan.ArchivePath, ct).ConfigureAwait(false);
+                    // The archive is already modified and validated at this point: a GUI refresh failure (bridge busy,
+                    // window closing) must not turn a successful apply into an error the AI then "retries".
+                    var guiRefreshed = await TryRefreshGuiAsync(plan.ArchivePath, ct).ConfigureAwait(false);
                     return new
                     {
                         applied = true,
@@ -1050,8 +1078,8 @@ namespace CodeWalker.AI.Mcp
                     var backupPath = JsonArgs.RequireString(args, "backup_file_path");
                     var target = JsonArgs.GetString(args, "target_archive_path");
                     var validation = await workspace.RestoreBackupAsync(backupPath, target, ct).ConfigureAwait(false);
-                    await bridge.RefreshArchiveInGuiAsync(validation.ArchivePath, ct).ConfigureAwait(false);
-                    return new { restored = true, validation };
+                    var guiRefreshed = await TryRefreshGuiAsync(validation.ArchivePath, ct).ConfigureAwait(false);
+                    return new { restored = true, guiRefreshed, validation };
                 }
             });
 
@@ -1171,7 +1199,7 @@ namespace CodeWalker.AI.Mcp
                 {
                     var planId = JsonArgs.RequireString(args, "plan_id");
                     var exec = await diagnostics.ExecuteConfirmedRepairAsync(planId, ct).ConfigureAwait(false);
-                    await bridge.RefreshArchiveInGuiAsync(exec.ArchivePath, ct).ConfigureAwait(false);
+                    await TryRefreshGuiAsync(exec.ArchivePath, ct).ConfigureAwait(false);
                     return exec;
                 }
             });
@@ -1470,10 +1498,10 @@ namespace CodeWalker.AI.Mcp
                 Name = "model_open_in_blender",
                 Category = "model_workshop",
                 AccessLevel = ToolAccessLevel.UiAction,
-                Description = "Launch installed Blender GUI with an exported .obj, .blend, or generated .py workshop script.",
+                Description = "Launch installed Blender GUI with an exported .obj, Sollumz .xml, .blend, or a .py script generated in this session by model_generate_blender_script / model_export_for_blender (other .py files are refused).",
                 InputSchema = McpSchemaBuilder.Object(new Dictionary<string, object>
                 {
-                    ["file_path"] = McpSchemaBuilder.String("Optional .py, .blend, or .obj file to open in Blender")
+                    ["file_path"] = McpSchemaBuilder.String("Optional .obj, .xml, .blend, or session-generated .py file to open in Blender")
                 }),
                 Handler = (args, _) => Task.FromResult(modelWorkshop.OpenInBlender(JsonArgs.GetString(args, "file_path")))
             });

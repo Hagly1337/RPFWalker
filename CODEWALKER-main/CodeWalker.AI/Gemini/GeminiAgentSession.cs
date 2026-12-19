@@ -82,7 +82,7 @@ namespace CodeWalker.AI.Gemini
             }
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(timeoutSeconds, 15, 600)));
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(timeoutSeconds, 15, CodeWalker.AI.Mcp.McpServerEngine.LongRunningToolTimeoutSeconds)));
             var token = timeoutCts.Token;
 
             var tools = mcp.GetTools(allowedTools);

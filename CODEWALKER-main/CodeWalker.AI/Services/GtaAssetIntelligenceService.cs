@@ -1093,7 +1093,7 @@ namespace CodeWalker.AI.Services
             return "prop/general";
         }
 
-        private static (RpfFileEntry Entry, byte[] Decompressed) CreateVirtualEntryFromDisk(string fullPath, byte[] packed)
+        internal static (RpfFileEntry Entry, byte[] Decompressed) CreateVirtualEntryFromDisk(string fullPath, byte[] packed)
         {
             if (packed.Length >= 16 && BinaryPrimitives.ReadUInt32LittleEndian(packed) == Rsc7Magic)
             {

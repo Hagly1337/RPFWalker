@@ -50,10 +50,12 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
                 aiRuntime.Mcp.ToolActivityChanged += ev => ReportAiActivityFromBridge(ev, recordInOpLog: false);
 
                 mcpPipeServer = new NamedPipeApplicationBridgeServer(aiBridge);
-                mcpPipeServer.Start();
+                if (!mcpPipeServer.Start())
+                    AppLog.Write("[AI/MCP] Bridge pipe NOT started: " + mcpPipeServer.LastError);
 
                 mcpHttpServer = new LocalHttpMcpServer(aiRuntime.Mcp);
-                mcpHttpServer.Start();
+                if (!mcpHttpServer.Start())
+                    AppLog.Write($"[AI/MCP] HTTP MCP endpoint failed to start on ports {LocalHttpMcpServer.DefaultPort}-{LocalHttpMcpServer.DefaultPort + 15}.");
 
                 AiPanel?.AttachRuntime(aiRuntime, mcpPipeServer, mcpHttpServer);
                 AppLog.Write($"[AI/MCP] Runtime ready: tools={aiRuntime.Mcp.GetTools().Count}, agents={aiRuntime.AgentRegistry.GetAllAgents().Count}, http={mcpHttpServer.EndpointUrl}, pipe={mcpPipeServer.PipeName}");
@@ -62,6 +64,25 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
             {
                 AppLog.Write("[AI/MCP] Initialization error: " + ex);
             }
+        }
+
+        /// <summary>
+        /// Pushes the GUI's current GTA folder / generation into the AI runtime (keys + RpfManager.IsGen9).
+        /// The runtime is built in the constructor, before auto-detection or the settings dialog may change
+        /// the folder, and used to keep the stale (often empty) context until restart. Runs off the UI thread:
+        /// loading keys reads and searches the whole GTA executable.
+        /// </summary>
+        internal void SyncAiGtaContext()
+        {
+            var runtime = aiRuntime;
+            if (runtime == null) return;
+            var path = settings.GtaPath;
+            var gen9 = settings.GtaGen9;
+            _ = Task.Run(() =>
+            {
+                try { runtime.Workspace.ConfigureGtaContext(path, gen9); }
+                catch (Exception ex) { AppLog.Write("[AI/MCP] GTA context update failed: " + ex.Message); }
+            });
         }
 
         private void DisposeAiIntegration()
@@ -243,10 +264,26 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
             };
         }
 
+        private int bridgeOperationDepth;
+        private Exception lastBridgeOperationError;
+        private readonly SemaphoreSlim bridgeViewerLoadGate = new SemaphoreSlim(1, 1);
+
         internal async Task<bool> OpenArchiveFromBridgeAsync(string archivePath)
         {
             if (string.IsNullOrWhiteSpace(archivePath) || !File.Exists(archivePath)) return false;
-            await OpenArchiveAsync(archivePath);
+            bridgeOperationDepth++;
+            lastBridgeOperationError = null;
+            try
+            {
+                await OpenArchiveAsync(archivePath);
+            }
+            finally
+            {
+                bridgeOperationDepth--;
+            }
+            var error = lastBridgeOperationError;
+            lastBridgeOperationError = null;
+            if (error != null) throw error;
             return string.Equals(currentArchivePath, archivePath, StringComparison.OrdinalIgnoreCase);
         }
 
@@ -275,6 +312,25 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
         }
 
         internal async Task<ViewerStateSnapshot> LoadAssetInViewerFromBridgeAsync(
+            string archivePath,
+            string entryPath,
+            string localFilePath,
+            CancellationToken ct)
+        {
+            // Concurrent loads (now that bridge UI tasks are no longer serialized) each took "the first viewer
+            // that was not there before" and could return each other's window/state.
+            await bridgeViewerLoadGate.WaitAsync(ct);
+            try
+            {
+                return await LoadAssetInViewerFromBridgeCoreAsync(archivePath, entryPath, localFilePath, ct);
+            }
+            finally
+            {
+                bridgeViewerLoadGate.Release();
+            }
+        }
+
+        private async Task<ViewerStateSnapshot> LoadAssetInViewerFromBridgeCoreAsync(
             string archivePath,
             string entryPath,
             string localFilePath,

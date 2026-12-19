@@ -99,19 +99,11 @@ namespace CodeWalker.AI.MultiAgent
             {
                 ct.ThrowIfCancellationRequested();
                 Emit($"[Master] Dispatching serialized task to {st.AgentId}...");
-                if (st.RequiresWriteLock && !string.IsNullOrWhiteSpace(st.ArchivePath))
-                {
-                    using (await workspace.WriteCoordinator.AcquireWriteLockAsync(st.ArchivePath, ct).ConfigureAwait(false))
-                    {
-                        var res = await ExecuteWithRetryAsync(st, null, ct).ConfigureAwait(false);
-                        report.SubagentResults.Add(res);
-                    }
-                }
-                else
-                {
-                    var res = await ExecuteWithRetryAsync(st, null, ct).ConfigureAwait(false);
-                    report.SubagentResults.Add(res);
-                }
+                // This wave already runs strictly one task at a time, and every mutating tool takes the archive
+                // write lock itself. Holding that (non-reentrant) lock here dead-locked archive_repair_execute /
+                // archive_apply_plan issued by the specialist until the agent lease timed out.
+                var res = await ExecuteWithRetryAsync(st, null, ct).ConfigureAwait(false);
+                report.SubagentResults.Add(res);
             }
 
             // Step 4: Detect cross-agent contradictions

@@ -3,6 +3,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -14,6 +16,9 @@ namespace CodeWalker.AI.Bridge
     public interface IApplicationBridge
     {
         bool IsGuiConnected { get; }
+
+        /// <summary>Re-checks the GUI connection when the cached <see cref="IsGuiConnected"/> flag is false.</summary>
+        Task<bool> EnsureGuiConnectedAsync(CancellationToken ct = default) => Task.FromResult(IsGuiConnected);
         Task<AppStatusSnapshot> GetStatusAsync(CancellationToken ct = default);
         Task<IReadOnlyList<OpenDocumentInfo>> GetOpenDocumentsAsync(CancellationToken ct = default);
         Task<ActiveArchiveSnapshot> GetActiveArchiveAsync(CancellationToken ct = default);
@@ -61,47 +66,124 @@ namespace CodeWalker.AI.Bridge
             PropertyNameCaseInsensitive = true
         };
 
+        private const int ListenerCount = 4;
+
         private readonly string pipeName;
-        private readonly string authToken;
+        private readonly string explicitAuthToken;
         private readonly IApplicationBridge target;
         private readonly CancellationTokenSource cts = new CancellationTokenSource();
-        private Task acceptLoopTask;
-        private bool disposed;
+        private readonly CancellationToken shutdownToken;
+        private volatile string authToken;
+        private Task[] acceptLoops;
+        private volatile bool disposed;
 
         public string PipeName => pipeName;
-        public bool IsRunning => acceptLoopTask != null && !acceptLoopTask.IsCompleted && !disposed;
+        public bool IsRunning => acceptLoops != null && !disposed && Array.Exists(acceptLoops, t => !t.IsCompleted);
 
         public NamedPipeApplicationBridgeServer(IApplicationBridge target, string pipeName = null, string authToken = null)
         {
             this.target = target ?? throw new ArgumentNullException(nameof(target));
             this.pipeName = string.IsNullOrWhiteSpace(pipeName) ? McpSecurityPolicy.GetDefaultPipeName() : pipeName;
-            this.authToken = string.IsNullOrWhiteSpace(authToken) ? McpSecurityPolicy.GetOrCreateLocalTokenFile() : authToken;
+            explicitAuthToken = string.IsNullOrWhiteSpace(authToken) ? null : authToken;
+            this.authToken = explicitAuthToken ?? McpSecurityPolicy.GetOrCreateLocalTokenFile();
+            shutdownToken = cts.Token;
         }
 
-        public void Start()
-        {
-            if (acceptLoopTask != null) return;
-            acceptLoopTask = Task.Run(AcceptLoopAsync);
-        }
+        /// <summary>Why <see cref="Start"/> returned false (e.g. another RPF Walker instance owns the pipe name).</summary>
+        public string LastError { get; private set; }
 
-        private async Task AcceptLoopAsync()
+        public bool Start()
         {
-            while (!cts.IsCancellationRequested)
+            if (disposed) return false;
+            if (acceptLoops != null) return true;
+
+            // The first instance is created with FirstPipeInstance: if a second RPF Walker window already owns
+            // this pipe name, both processes used to accept connections under the same name and each STDIO
+            // bridge call landed in a random process (open_archive in one window, viewer_get_state in the other).
+            NamedPipeServerStream first;
+            try
             {
-                NamedPipeServerStream server = null;
+                first = CreateServerInstance(firstInstance: true);
+            }
+            catch (Exception ex)
+            {
+                LastError = ex is UnauthorizedAccessException || ex is IOException
+                    ? $"Pipe '{pipeName}' is already owned by another process (another RPF Walker instance?): {ex.Message}"
+                    : ex.Message;
+                return false;
+            }
+
+            // Several instances wait for connections at once. With a single instance there is a window after
+            // every accepted client (until the next instance is created) in which concurrent STDIO hosts or
+            // the probe of a freshly started `RPF Walker.exe --mcp` find no listening instance and give up
+            // ("GUI bridge pipe is unreachable" although the GUI is alive).
+            var loops = new Task[ListenerCount];
+            loops[0] = Task.Run(() => AcceptLoopAsync(first));
+            for (var i = 1; i < loops.Length; i++) loops[i] = Task.Run(() => AcceptLoopAsync(null));
+            acceptLoops = loops;
+            return true;
+        }
+
+        /// <summary>
+        /// Creates a pipe instance whose DACL grants the current USER SID. PipeOptions.CurrentUserOnly builds the
+        /// DACL from the token OWNER, which for an elevated (Run as administrator) GUI is BUILTIN\Administrators;
+        /// a normal, non-elevated `RPF Walker.exe --mcp` started by an MCP client only holds that group as
+        /// deny-only and got ACCESS_DENIED although the GUI was alive.
+        /// </summary>
+        private NamedPipeServerStream CreateServerInstance(bool firstInstance)
+        {
+            var options = PipeOptions.Asynchronous | (firstInstance ? PipeOptions.FirstPipeInstance : PipeOptions.None);
+            SecurityIdentifier user = null;
+            try
+            {
+                using var identity = WindowsIdentity.GetCurrent();
+                user = identity.User;
+            }
+            catch
+            {
+            }
+
+            if (user != null)
+            {
+                var security = new PipeSecurity();
+                security.SetOwner(user);
+                security.AddAccessRule(new PipeAccessRule(user,
+                    PipeAccessRights.ReadWrite | PipeAccessRights.CreateNewInstance | PipeAccessRights.Synchronize,
+                    AccessControlType.Allow));
+                return NamedPipeServerStreamAcl.Create(
+                    pipeName,
+                    PipeDirection.InOut,
+                    NamedPipeServerStream.MaxAllowedServerInstances,
+                    PipeTransmissionMode.Byte,
+                    options,
+                    0,
+                    0,
+                    security);
+            }
+
+            return new NamedPipeServerStream(
+                pipeName,
+                PipeDirection.InOut,
+                NamedPipeServerStream.MaxAllowedServerInstances,
+                PipeTransmissionMode.Byte,
+                options | PipeOptions.CurrentUserOnly);
+        }
+
+        private async Task AcceptLoopAsync(NamedPipeServerStream initial)
+        {
+            var ct = shutdownToken;
+            while (!ct.IsCancellationRequested)
+            {
+                NamedPipeServerStream server = initial;
+                initial = null;
                 try
                 {
-                    server = new NamedPipeServerStream(
-                        pipeName,
-                        PipeDirection.InOut,
-                        NamedPipeServerStream.MaxAllowedServerInstances,
-                        PipeTransmissionMode.Byte,
-                        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                    server ??= CreateServerInstance(firstInstance: false);
 
-                    await server.WaitForConnectionAsync(cts.Token).ConfigureAwait(false);
+                    await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
                     var clientStream = server;
                     server = null;
-                    _ = Task.Run(() => HandleClientAsync(clientStream, cts.Token));
+                    _ = Task.Run(() => HandleClientAsync(clientStream, ct));
                 }
                 catch (OperationCanceledException)
                 {
@@ -111,7 +193,7 @@ namespace CodeWalker.AI.Bridge
                 catch
                 {
                     server?.Dispose();
-                    try { await Task.Delay(250, cts.Token).ConfigureAwait(false); } catch { break; }
+                    try { await Task.Delay(250, ct).ConfigureAwait(false); } catch { break; }
                 }
             }
         }
@@ -124,7 +206,13 @@ namespace CodeWalker.AI.Bridge
             {
                 try
                 {
-                    var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                    // A client that connects and never sends a request must not pin a server instance forever.
+                    string line;
+                    using (var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                    {
+                        readTimeout.CancelAfter(TimeSpan.FromSeconds(30));
+                        line = await reader.ReadLineAsync(readTimeout.Token).ConfigureAwait(false);
+                    }
                     if (string.IsNullOrWhiteSpace(line)) return;
 
                     var req = JsonSerializer.Deserialize<PipeBridgeRequest>(line, JsonOptions);
@@ -145,20 +233,44 @@ namespace CodeWalker.AI.Bridge
                 }
                 catch (OperationCanceledException)
                 {
-                    await WriteResponseAsync(writer, false, null, "Operation cancelled.").ConfigureAwait(false);
+                    try { await WriteResponseAsync(writer, false, null, "Operation cancelled.").ConfigureAwait(false); } catch { }
                 }
                 catch (Exception ex)
                 {
-                    await WriteResponseAsync(writer, false, null, ex.Message).ConfigureAwait(false);
+                    // The client may already be gone (broken pipe); never let this escape as an unobserved task fault.
+                    try { await WriteResponseAsync(writer, false, null, ex.Message).ConfigureAwait(false); } catch { }
                 }
             }
         }
 
         private bool ValidateToken(string supplied)
         {
-            if (string.IsNullOrWhiteSpace(authToken)) return true;
-            if (string.IsNullOrWhiteSpace(supplied)) return false;
-            var a = Encoding.UTF8.GetBytes(authToken);
+            if (string.IsNullOrWhiteSpace(supplied)) return string.IsNullOrWhiteSpace(authToken);
+            if (TokenEquals(authToken, supplied)) return true;
+            if (explicitAuthToken != null) return false;
+
+            // The shared token file may have been (re)created by another process after this server started
+            // (first run race between the GUI and a STDIO host, or the user deleted it). Re-read it instead of
+            // rejecting every new client until the GUI is restarted.
+            try
+            {
+                var current = McpSecurityPolicy.GetOrCreateLocalTokenFile();
+                if (!string.Equals(current, authToken, StringComparison.Ordinal) && TokenEquals(current, supplied))
+                {
+                    authToken = current;
+                    return true;
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        private static bool TokenEquals(string expected, string supplied)
+        {
+            if (string.IsNullOrWhiteSpace(expected) || string.IsNullOrWhiteSpace(supplied)) return false;
+            var a = Encoding.UTF8.GetBytes(expected);
             var b = Encoding.UTF8.GetBytes(supplied);
             return a.Length == b.Length && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(a, b);
         }
@@ -232,7 +344,9 @@ namespace CodeWalker.AI.Bridge
             if (disposed) return;
             disposed = true;
             try { cts.Cancel(); } catch { }
-            try { cts.Dispose(); } catch { }
+            // Wait briefly so the pending server instances are closed and the pipe name is released.
+            // The CTS is not disposed: in-flight client handlers still observe its token.
+            try { if (acceptLoops != null) Task.WaitAll(acceptLoops, TimeSpan.FromSeconds(2)); } catch { }
         }
     }
 
@@ -249,26 +363,51 @@ namespace CodeWalker.AI.Bridge
         };
 
         private readonly string pipeName;
-        private readonly string authToken;
+        private readonly bool explicitToken;
         private readonly int connectTimeoutMs;
+        private readonly int responseTimeoutMs;
+        private volatile string authToken;
         private volatile bool lastConnected;
 
         public NamedPipeApplicationBridgeClient(
             string pipeName = null,
             string authToken = null,
-            int connectTimeoutMs = 1000)
+            int connectTimeoutMs = 3000,
+            int responseTimeoutMs = 10 * 60 * 1000)
         {
             this.pipeName = string.IsNullOrWhiteSpace(pipeName) ? McpSecurityPolicy.GetDefaultPipeName() : pipeName;
-            this.authToken = string.IsNullOrWhiteSpace(authToken) ? McpSecurityPolicy.GetOrCreateLocalTokenFile() : authToken;
+            explicitToken = !string.IsNullOrWhiteSpace(authToken);
+            this.authToken = explicitToken ? authToken : McpSecurityPolicy.GetOrCreateLocalTokenFile();
             this.connectTimeoutMs = Math.Clamp(connectTimeoutMs, 100, 15000);
+            this.responseTimeoutMs = Math.Clamp(responseTimeoutMs, 1000, 60 * 60 * 1000);
         }
 
         public bool IsGuiConnected => lastConnected;
+
+        /// <summary>The reason of the last failed probe (timeout, Unauthorized, access denied, ...).</summary>
+        public string LastProbeError { get; private set; }
+
+        private long lastProbeTicks;
+
+        /// <summary>
+        /// Returns true when the GUI answers. A false cached flag (one transient pipe failure) triggers a real
+        /// probe, rate-limited to one per second so a dead GUI does not add a 3 s connect wait to every call.
+        /// </summary>
+        public async Task<bool> EnsureGuiConnectedAsync(CancellationToken ct = default)
+        {
+            if (lastConnected) return true;
+            var now = Environment.TickCount64;
+            var last = Interlocked.Read(ref lastProbeTicks);
+            if (last != 0 && now - last < 1000) return false;
+            Interlocked.Exchange(ref lastProbeTicks, now);
+            return await ProbeAsync(ct).ConfigureAwait(false);
+        }
 
         public async Task<bool> ProbeAsync(CancellationToken ct = default)
         {
             var res = await TryCallAsync<JsonElement>("ping", null, ct).ConfigureAwait(false);
             lastConnected = res.Success;
+            LastProbeError = res.Success ? null : res.Error;
             return res.Success;
         }
 
@@ -285,19 +424,45 @@ namespace CodeWalker.AI.Bridge
 
         private async Task<(bool Success, T Value, string Error)> TryCallAsync<T>(string method, object parameters, CancellationToken ct)
         {
+            var res = await TryCallOnceAsync<T>(method, parameters, ct).ConfigureAwait(false);
+            if (!res.Success && !explicitToken && res.Error?.Contains("Unauthorized", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                // The GUI may have created/rotated the shared token file after this host started: reload once.
+                try
+                {
+                    var fresh = McpSecurityPolicy.GetOrCreateLocalTokenFile();
+                    if (!string.Equals(fresh, authToken, StringComparison.Ordinal))
+                    {
+                        authToken = fresh;
+                        res = await TryCallOnceAsync<T>(method, parameters, ct).ConfigureAwait(false);
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return res;
+        }
+
+        private async Task<(bool Success, T Value, string Error)> TryCallOnceAsync<T>(string method, object parameters, CancellationToken ct)
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             try
             {
                 using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeoutCts.CancelAfter(connectTimeoutMs);
                 await client.ConnectAsync(timeoutCts.Token).ConfigureAwait(false);
+
+                // Connected: from now on the budget is the response timeout (long GUI work such as loading a
+                // model must not be cut off by the short connect timeout, but a hung GUI must not hang us forever).
+                timeoutCts.CancelAfter(responseTimeoutMs);
 
                 using var writer = new StreamWriter(client, new UTF8Encoding(false), 8192, leaveOpen: true) { AutoFlush = true };
                 using var reader = new StreamReader(client, new UTF8Encoding(false), false, 8192, leaveOpen: true);
 
                 var payload = JsonSerializer.Serialize(new { token = authToken, method, @params = parameters }, JsonOptions);
-                await writer.WriteLineAsync(payload).ConfigureAwait(false);
-                var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                await writer.WriteLineAsync(payload.AsMemory(), timeoutCts.Token).ConfigureAwait(false);
+                var line = await reader.ReadLineAsync(timeoutCts.Token).ConfigureAwait(false);
                 if (string.IsNullOrWhiteSpace(line))
                 {
                     lastConnected = false;
@@ -315,6 +480,8 @@ namespace CodeWalker.AI.Bridge
                 {
                     if (resp.Error?.Contains("Unauthorized", StringComparison.OrdinalIgnoreCase) == true)
                         lastConnected = false;
+                    else
+                        lastConnected = true; // the GUI answered; the call itself failed
                     return (false, default, resp.Error ?? "Bridge call failed.");
                 }
 
@@ -331,10 +498,15 @@ namespace CodeWalker.AI.Bridge
             {
                 throw;
             }
-            catch
+            catch (OperationCanceledException)
             {
                 lastConnected = false;
-                return (false, default, "RPF Walker GUI bridge pipe is unreachable.");
+                return (false, default, $"RPF Walker GUI bridge did not respond to '{method}' in time (pipe '{pipeName}').");
+            }
+            catch (Exception ex)
+            {
+                lastConnected = false;
+                return (false, default, $"RPF Walker GUI bridge pipe is unreachable ({ex.GetType().Name}: {ex.Message}).");
             }
         }
 

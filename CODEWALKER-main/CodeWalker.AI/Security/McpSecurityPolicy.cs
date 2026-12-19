@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 namespace CodeWalker.AI.Security
 {
@@ -53,6 +54,8 @@ namespace CodeWalker.AI.Security
         public string SourceLocalPath { get; init; } = string.Empty;
         public string NewName { get; init; } = string.Empty;
         public long SourceSizeBytes { get; init; }
+        /// <summary>SHA-256 of the source file at plan time: apply refuses bytes the user did not approve.</summary>
+        public string SourceSha256 { get; init; } = string.Empty;
         public string Notes { get; init; } = string.Empty;
     }
 
@@ -185,8 +188,9 @@ namespace CodeWalker.AI.Security
             if (string.IsNullOrWhiteSpace(fullPath) || string.IsNullOrWhiteSpace(directoryPath))
                 return false;
             var normDir = NormalizeDirectoryPath(directoryPath);
-            var normPath = Path.GetFullPath(fullPath);
-            return normPath.StartsWith(normDir, StringComparison.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(normDir)) return false;
+            // Separator-aware: "D:\GTA\mods_old\x.rpf" is NOT inside "D:\GTA\mods".
+            return IsPathUnderRoot(fullPath, normDir);
         }
 
         /// <summary>
@@ -299,6 +303,32 @@ namespace CodeWalker.AI.Security
             return combined;
         }
 
+        private static readonly HashSet<string> NeverOverwriteExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".rpf", ".exe", ".dll", ".asi", ".sys", ".bat", ".cmd", ".ps1", ".lnk", ".vbs", ".js", ".msi", ".scr"
+        };
+
+        /// <summary>
+        /// Output-file validation for tools that are allowed in READ-ONLY mode (metadata export, screenshots):
+        /// the extension must be one the tool actually produces, so they can no longer truncate an original
+        /// .rpf archive or an executable by pointing output_path at it.
+        /// </summary>
+        public string ValidateOutputFilePath(string path, params string[] allowedExtensions)
+        {
+            var full = ValidateFileSystemPath(path, mustExist: false);
+            var ext = Path.GetExtension(full);
+            if (NeverOverwriteExtensions.Contains(ext) ||
+                (allowedExtensions != null && allowedExtensions.Length > 0 &&
+                 !allowedExtensions.Any(a => string.Equals(a, ext, StringComparison.OrdinalIgnoreCase))))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Output file '{Path.GetFileName(full)}' must have one of these extensions: {string.Join(", ", allowedExtensions ?? Array.Empty<string>())}.");
+            }
+            if (Directory.Exists(full))
+                throw new ArgumentException("Output path is a directory, expected a file: " + full);
+            return full;
+        }
+
         public static bool IsPathUnderRoot(string candidateFullPath, string rootFullPath)
         {
             var cand = Path.GetFullPath(candidateFullPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
@@ -311,7 +341,11 @@ namespace CodeWalker.AI.Security
         {
             try
             {
-                return Path.GetFullPath(path.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                var full = Path.GetFullPath(path.Trim());
+                // Keep drive roots intact: "G:\" trimmed to "G:" made Path.Combine("G:", "mods") the
+                // drive-RELATIVE "G:mods" (resolved against the per-drive current directory).
+                if (string.Equals(Path.GetPathRoot(full), full, StringComparison.OrdinalIgnoreCase)) return full;
+                return full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
             }
             catch
             {
@@ -326,16 +360,59 @@ namespace CodeWalker.AI.Security
                 : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RPF Walker");
             Directory.CreateDirectory(dir);
             var tokenPath = Path.Combine(dir, "mcp-auth.token");
-            if (File.Exists(tokenPath))
-            {
-                var existing = File.ReadAllText(tokenPath).Trim();
-                if (existing.Length >= 32) return existing;
-            }
 
-            var bytes = RandomNumberGenerator.GetBytes(32);
-            var token = Convert.ToHexString(bytes).ToLowerInvariant();
-            File.WriteAllText(tokenPath, token, new UTF8Encoding(false));
-            return token;
+            // The GUI and `RPF Walker.exe --mcp` start concurrently on first run. The old read-then-write let
+            // both generate different tokens (last writer wins -> "Unauthorized bridge token" until restart),
+            // and a read racing a write threw IOException, which aborted the whole AI/MCP initialisation of the
+            // GUI (no pipe, no HTTP endpoint). Create the file atomically and retry transient sharing errors.
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    var existing = TryReadToken(tokenPath);
+                    if (existing != null) return existing;
+
+                    var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+                    var temp = tokenPath + "." + Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture) + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
+                    File.WriteAllText(temp, token, new UTF8Encoding(false));
+                    try
+                    {
+                        if (File.Exists(tokenPath))
+                        {
+                            // Present but invalid (empty/truncated): replace it.
+                            if (TryReadToken(tokenPath) is { } raced) return raced;
+                            File.Move(temp, tokenPath, overwrite: true);
+                        }
+                        else
+                        {
+                            // Fails with IOException if another process created it in the meantime -> loop and read theirs.
+                            File.Move(temp, tokenPath, overwrite: false);
+                        }
+                        return token;
+                    }
+                    finally
+                    {
+                        try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+                    }
+                }
+                catch (IOException) when (attempt < 20)
+                {
+                    Thread.Sleep(50);
+                }
+                catch (UnauthorizedAccessException) when (attempt < 20)
+                {
+                    Thread.Sleep(50);
+                }
+            }
+        }
+
+        private static string TryReadToken(string tokenPath)
+        {
+            if (!File.Exists(tokenPath)) return null;
+            using var fs = new FileStream(tokenPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(fs, Encoding.UTF8);
+            var existing = reader.ReadToEnd().Trim();
+            return existing.Length >= 32 ? existing : null;
         }
 
         public static string GetDefaultPipeName()

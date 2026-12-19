@@ -6,6 +6,7 @@ using CodeWalker.AI.MultiAgent;
 using CodeWalker.AI.Security;
 using CodeWalker.AI.Services;
 using System;
+using System.Threading.Tasks;
 
 namespace CodeWalker.AI
 {
@@ -50,17 +51,22 @@ namespace CodeWalker.AI
             WriteCoordinator = new ArchiveWriteCoordinator();
             Workspace = new RpfWorkspaceService(Security, Confirmations, OperationLog, WriteCoordinator);
 
-            if (!string.IsNullOrWhiteSpace(gtaPath))
-                Workspace.ConfigureGtaContext(gtaPath, gtaGen9);
-            else
-                RpfKeyInitializer.EnsureLoaded(null, false, out _, out _);
+            // Key loading reads and SHA-1-searches the whole GTA executable (tens of MB, seconds). The runtime is
+            // built in the GUI's MainWindow constructor, so do it in the background; every archive operation calls
+            // RpfKeyInitializer.EnsureLoaded itself (under its lock) and simply waits for/joins this load.
+            Workspace.SetGtaContext(gtaPath, gtaGen9);
+            _ = Task.Run(() =>
+            {
+                try { RpfKeyInitializer.EnsureLoaded(string.IsNullOrWhiteSpace(gtaPath) ? null : gtaPath, gtaGen9, out _, out _); }
+                catch { }
+            });
 
             AssetIntelligence = new GtaAssetIntelligenceService(Workspace, Security);
             Diagnostics = new ArchiveDiagnosticsService(Workspace, Security, Confirmations);
             ModelWorkshop = new ModelWorkshopService(Workspace, AssetIntelligence, Security);
             ModsWorkspace = new ModsWorkspaceService(Workspace, Security);
 
-            Mcp = new McpServerEngine(Security, OperationLog, () => Bridge.IsGuiConnected);
+            Mcp = new McpServerEngine(Security, OperationLog, () => Bridge.IsGuiConnected, ct => Bridge.EnsureGuiConnectedAsync(ct));
             SharedContext = new SharedContextStore();
             AgentRegistry = new AgentRegistry();
             AgentRegistry.RegisterDefaultRpfWalkerAgents();

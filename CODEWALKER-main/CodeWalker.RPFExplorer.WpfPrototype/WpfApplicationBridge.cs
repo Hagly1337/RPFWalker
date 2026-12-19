@@ -25,7 +25,7 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
         });
         private readonly CancellationTokenSource cts = new CancellationTokenSource();
         private readonly Task workerTask;
-        private bool disposed;
+        private volatile bool disposed;
 
         public WpfApplicationBridge(MainWindow mainWindow)
         {
@@ -59,11 +59,21 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
         private Task<T> EnqueueUiAsync<T>(Func<T> uiAction, CancellationToken ct)
         {
             var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-            using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+            if (disposed || mainWindow.Dispatcher.HasShutdownStarted)
+            {
+                tcs.TrySetException(new InvalidOperationException("RPF Walker GUI is shutting down."));
+                return tcs.Task;
+            }
+
+            // The registration must live until the work completes (a `using var` here was disposed as soon as
+            // this method returned, so cancelling a queued call never released the caller).
+            var reg = ct.CanBeCanceled ? ct.Register(() => tcs.TrySetCanceled(ct)) : default;
+            _ = tcs.Task.ContinueWith(_ => reg.Dispose(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
 
             async Task ExecuteAsync()
             {
-                if (ct.IsCancellationRequested || mainWindow.Dispatcher.HasShutdownStarted)
+                if (tcs.Task.IsCompleted) return;
+                if (disposed || ct.IsCancellationRequested || mainWindow.Dispatcher.HasShutdownStarted)
                 {
                     tcs.TrySetCanceled(ct);
                     return;
@@ -84,42 +94,84 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
                 }
             }
 
-            if (!queue.Writer.TryWrite(ExecuteAsync))
-            {
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        await queue.Writer.WriteAsync(ExecuteAsync, ct).ConfigureAwait(false);
-                    }
-                    catch (Exception ex)
-                    {
-                        tcs.TrySetException(ex);
-                    }
-                }, ct);
-            }
-
+            Enqueue(ExecuteAsync, tcs, ct);
             return tcs.Task;
         }
 
         private Task<T> EnqueueUiTaskAsync<T>(Func<Task<T>> uiAsyncAction, CancellationToken ct)
         {
             var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-            using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+            if (disposed || mainWindow.Dispatcher.HasShutdownStarted)
+            {
+                tcs.TrySetException(new InvalidOperationException("RPF Walker GUI is shutting down."));
+                return tcs.Task;
+            }
+
+            var reg = ct.CanBeCanceled ? ct.Register(() => tcs.TrySetCanceled(ct)) : default;
+            _ = tcs.Task.ContinueWith(_ => reg.Dispose(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
 
             async Task ExecuteAsync()
             {
-                if (ct.IsCancellationRequested || mainWindow.Dispatcher.HasShutdownStarted)
+                if (tcs.Task.IsCompleted) return;
+                if (disposed || ct.IsCancellationRequested || mainWindow.Dispatcher.HasShutdownStarted)
                 {
                     tcs.TrySetCanceled(ct);
                     return;
                 }
 
+                Task<T> innerTask;
                 try
                 {
-                    var innerTask = await mainWindow.Dispatcher.InvokeAsync(uiAsyncAction, DispatcherPriority.Normal, ct);
-                    var result = await innerTask.ConfigureAwait(false);
-                    tcs.TrySetResult(result);
+                    // Only the synchronous part (starting the UI operation) is serialized through the queue.
+                    innerTask = await mainWindow.Dispatcher.InvokeAsync(uiAsyncAction, DispatcherPriority.Normal, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    tcs.TrySetCanceled(ct);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                    return;
+                }
+
+                // Do NOT await the inner task here: it may run for a long time (opening/refreshing a 2 GB archive,
+                // waiting up to 25 s for a model scene). Awaiting it blocked the single-reader queue, so every other
+                // bridge call - including app.status used as a liveness check - hung and the GUI looked unreachable.
+                _ = CompleteFromAsync(innerTask, tcs, ct);
+            }
+
+            Enqueue(ExecuteAsync, tcs, ct);
+            return tcs.Task;
+        }
+
+        private static async Task CompleteFromAsync<T>(Task<T> innerTask, TaskCompletionSource<T> tcs, CancellationToken ct)
+        {
+            try
+            {
+                var result = await innerTask.ConfigureAwait(false);
+                tcs.TrySetResult(result);
+            }
+            catch (OperationCanceledException)
+            {
+                tcs.TrySetCanceled(ct);
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
+        }
+
+        private void Enqueue<T>(Func<Task> work, TaskCompletionSource<T> tcs, CancellationToken ct)
+        {
+            if (queue.Writer.TryWrite(work)) return;
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await queue.Writer.WriteAsync(work, ct).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -129,24 +181,7 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
                 {
                     tcs.TrySetException(ex);
                 }
-            }
-
-            if (!queue.Writer.TryWrite(ExecuteAsync))
-            {
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        await queue.Writer.WriteAsync(ExecuteAsync, ct).ConfigureAwait(false);
-                    }
-                    catch (Exception ex)
-                    {
-                        tcs.TrySetException(ex);
-                    }
-                }, ct);
-            }
-
-            return tcs.Task;
+            });
         }
 
         public Task<AppStatusSnapshot> GetStatusAsync(CancellationToken ct = default) =>
@@ -244,7 +279,12 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
             disposed = true;
             queue.Writer.TryComplete();
             try { cts.Cancel(); } catch { }
-            try { cts.Dispose(); } catch { }
+            // Work still sitting in the queue: run each item so its TaskCompletionSource is completed
+            // (it sees HasShutdownStarted/cancellation and cancels) instead of leaving pipe clients hanging.
+            while (queue.Reader.TryRead(out var pending))
+            {
+                try { _ = pending(); } catch { }
+            }
         }
     }
 }

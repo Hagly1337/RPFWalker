@@ -10,6 +10,7 @@ using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 
 namespace CodeWalker.RpfExplorer.WpfPrototype
@@ -53,7 +54,10 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
             var requireToken = false;
             var printConfig = false;
             var launchGui = false;
-            var waitGuiSeconds = 0;
+            // MCP clients often spawn `RPF Walker.exe --mcp` at the same moment the GUI starts (or while its
+            // pipe instances are busy). A single 1 s probe made the server exit with code 2 and the client marked
+            // it as failed for the whole session; wait a few seconds by default (override with --wait-gui N).
+            var waitGuiSeconds = 8;
             var gen9 = false;
             string gtaPath = null;
             string pipeName = null;
@@ -121,15 +125,26 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
                 return 0;
             }
 
-            var resolvedToken = string.IsNullOrWhiteSpace(authToken)
-                ? McpSecurityPolicy.GetOrCreateLocalTokenFile()
-                : authToken;
+            // The GUI's pipe server always validates against the shared per-user token file, so the bridge client
+            // must use that file too (and reload it if the GUI rotates it). An explicit --token / RPFWALKER_MCP_TOKEN
+            // used to be sent instead and every bridge call failed with "Unauthorized bridge token".
+            var fileToken = McpSecurityPolicy.GetOrCreateLocalTokenFile();
+            if (!string.IsNullOrWhiteSpace(authToken) && !string.Equals(authToken, fileToken, StringComparison.Ordinal))
+            {
+                Console.Error.WriteLine("[rpfwalker-mcp] NOTE: --token / RPFWALKER_MCP_TOKEN is ignored for the GUI bridge; the shared local token file is used.");
+            }
+            if (requireToken)
+            {
+                // The process that spawned us owns stdin; a token check on STDIO either compared the token with
+                // itself (no-op) or rejected every standard MCP client (they never send _meta.authToken).
+                Console.Error.WriteLine("[rpfwalker-mcp] NOTE: --require-auth does not apply to the STDIO transport and is ignored.");
+            }
 
             var policy = new McpSecurityPolicy
             {
                 ReadOnlyMode = readOnlyOverride ?? true,
-                RequireLocalAuthToken = requireToken,
-                LocalAuthToken = resolvedToken
+                RequireLocalAuthToken = false,
+                LocalAuthToken = fileToken
             };
             foreach (var root in allowedRoots) policy.AddAllowedRoot(root);
 
@@ -139,7 +154,7 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
                 gen9 |= ExplorerSettings.Current.GtaGen9;
             }
 
-            var bridgeClient = new NamedPipeApplicationBridgeClient(pipeName, resolvedToken);
+            var bridgeClient = new NamedPipeApplicationBridgeClient(pipeName);
             var guiConnected = await bridgeClient.ProbeAsync().ConfigureAwait(false);
 
             if (!guiConnected && launchGui)
@@ -161,29 +176,6 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
                 }
             }
 
-            if (!guiConnected)
-            {
-                Console.Error.WriteLine(
-                    "[rpfwalker-mcp] ERROR: RPF Walker.exe GUI is not running or bridge pipe is unreachable. " +
-                    "MCP operates strictly with headless=false. Launch RPF Walker.exe first (or pass --launch-gui).");
-                return 2;
-            }
-
-            // Inherit READ-ONLY setting directly from the live RPF Walker GUI app
-            var guiStatus = await bridgeClient.GetStatusAsync().ConfigureAwait(false);
-            policy.ReadOnlyMode = readOnlyOverride ?? guiStatus?.ReadOnlyMcpMode ?? true;
-
-            using var runtime = new RpfWalkerAiRuntime(bridgeClient, policy, null, gtaPath, gen9);
-            runtime.ModelWorkshop.CustomBlenderPath = ExplorerSettings.Current.BlenderPath;
-            runtime.Mcp.ToolActivityChanged += ev =>
-            {
-                ev.Source = "stdio";
-                _ = bridgeClient.ReportAiActivityAsync(ev);
-            };
-            Console.Error.WriteLine(
-                $"[rpfwalker-mcp] Started inside RPF Walker.exe v{McpServerEngine.ServerVersion} (headless=false) | " +
-                $"tools={runtime.Mcp.GetTools().Count} | guiBridge=CONNECTED | readOnly={policy.ReadOnlyMode}");
-
             using var cts = new CancellationTokenSource();
             Console.CancelKeyPress += (_, e) =>
             {
@@ -191,9 +183,99 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
                 cts.Cancel();
             };
 
-            var transport = new StdioMcpTransport(runtime.Mcp, requireToken ? authToken : null);
+            if (guiConnected)
+            {
+                await ApplyGuiReadOnlyModeAsync(bridgeClient, policy, readOnlyOverride).ConfigureAwait(false);
+            }
+            else
+            {
+                // Do not exit: MCP clients do not respawn a server that died at startup, so a GUI started (or
+                // still loading keys) a few seconds later stayed "unavailable" for the whole session. Serve
+                // READ-ONLY; every tool call re-probes the pipe and returns a clear per-call error until the GUI
+                // is up, then the GUI's READ-ONLY setting is adopted once.
+                Console.Error.WriteLine(
+                    "[rpfwalker-mcp] WARNING: RPF Walker GUI bridge is not reachable yet (" + (bridgeClient.LastProbeError ?? "no answer") + "). " +
+                    "MCP operates strictly with headless=false: tool calls fail until RPF Walker.exe is running (or pass --launch-gui).");
+                _ = Task.Run(async () =>
+                {
+                    while (!cts.IsCancellationRequested)
+                    {
+                        try
+                        {
+                            await Task.Delay(2000, cts.Token).ConfigureAwait(false);
+                            if (bridgeClient.IsGuiConnected || await bridgeClient.ProbeAsync(cts.Token).ConfigureAwait(false))
+                            {
+                                await ApplyGuiReadOnlyModeAsync(bridgeClient, policy, readOnlyOverride).ConfigureAwait(false);
+                                Console.Error.WriteLine($"[rpfwalker-mcp] GUI bridge connected | readOnly={policy.ReadOnlyMode}");
+                                return;
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            return;
+                        }
+                        catch
+                        {
+                        }
+                    }
+                });
+            }
+
+            using var runtime = new RpfWalkerAiRuntime(bridgeClient, policy, null, gtaPath, gen9);
+            runtime.ModelWorkshop.CustomBlenderPath = ExplorerSettings.Current.BlenderPath;
+
+            // Activity events go through ONE ordered sender. Fire-and-forget calls each opened their own pipe
+            // connection and were handled in parallel, so "completed" could overtake "started" and the GUI
+            // banner stayed on "running ..." after the tool had finished.
+            var activity = Channel.CreateBounded<McpActivityEvent>(new BoundedChannelOptions(256)
+            {
+                SingleReader = true,
+                FullMode = BoundedChannelFullMode.DropOldest
+            });
+            runtime.Mcp.ToolActivityChanged += ev =>
+            {
+                ev.Source = "stdio";
+                activity.Writer.TryWrite(ev);
+            };
+            var activityPump = Task.Run(async () =>
+            {
+                try
+                {
+                    await foreach (var ev in activity.Reader.ReadAllAsync(cts.Token).ConfigureAwait(false))
+                    {
+                        try { await bridgeClient.ReportAiActivityAsync(ev, cts.Token).ConfigureAwait(false); } catch { }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            });
+
+            Console.Error.WriteLine(
+                $"[rpfwalker-mcp] Started inside RPF Walker.exe v{McpServerEngine.ServerVersion} (headless=false) | " +
+                $"tools={runtime.Mcp.GetTools().Count} | guiBridge={(guiConnected ? "CONNECTED" : "WAITING")} | readOnly={policy.ReadOnlyMode}");
+
+            var transport = new StdioMcpTransport(runtime.Mcp);
             await transport.RunAsync(Console.OpenStandardInput(), Console.OpenStandardOutput(), Console.Error, cts.Token).ConfigureAwait(false);
+            activity.Writer.TryComplete();
+            await Task.WhenAny(activityPump, Task.Delay(2000)).ConfigureAwait(false);
             return 0;
+        }
+
+        private static async Task ApplyGuiReadOnlyModeAsync(NamedPipeApplicationBridgeClient bridgeClient, McpSecurityPolicy policy, bool? readOnlyOverride)
+        {
+            // Inherit READ-ONLY setting directly from the live RPF Walker GUI app
+            AppStatusSnapshot guiStatus = null;
+            try
+            {
+                guiStatus = await bridgeClient.GetStatusAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // The GUI answered the ping but is busy (e.g. a long modal operation): stay safe (read-only) instead of crashing the host.
+                Console.Error.WriteLine("[rpfwalker-mcp] WARNING: could not read GUI status, defaulting to READ-ONLY: " + ex.Message);
+            }
+            policy.ReadOnlyMode = readOnlyOverride ?? guiStatus?.ReadOnlyMcpMode ?? true;
         }
     }
 }

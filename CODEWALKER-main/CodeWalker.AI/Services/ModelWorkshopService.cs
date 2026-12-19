@@ -4,11 +4,13 @@ using CodeWalker.GameFiles;
 using CodeWalker.ModelViewer;
 using Microsoft.Win32;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -82,6 +84,23 @@ namespace CodeWalker.AI.Services
         private readonly GtaAssetIntelligenceService assetIntel;
         private readonly McpSecurityPolicy security;
 
+        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
+
+        /// <summary>
+        /// Full path -> SHA-256 of every Python script this process generated. model_open_in_blender only runs
+        /// scripts listed here (and unmodified), so a read-only MCP client cannot use Blender --python to execute
+        /// arbitrary code (e.g. a .py extracted from a downloaded mod).
+        /// </summary>
+        private static readonly ConcurrentDictionary<string, string> GeneratedScripts =
+            new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Extensions model_import_from_xml may write (never .rpf/.exe/.dll/.asi or other host files).</summary>
+        private static readonly HashSet<string> CompiledAssetExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".ydr", ".ydd", ".yft", ".ybn", ".ytd", ".ycd", ".ypt", ".ynd", ".ynv", ".yld", ".yed", ".ywr", ".yvr",
+            ".awc", ".fxc", ".ypdb", ".yfd", ".mrf", ".rel", ".ymt", ".ymap", ".ytyp", ".ymf", ".cut", ".meta", ".dat"
+        };
+
         /// <summary>Optional user-configured path to blender.exe (or folder containing it).</summary>
         public string CustomBlenderPath { get; set; }
 
@@ -104,16 +123,27 @@ namespace CodeWalker.AI.Services
                 if (string.IsNullOrWhiteSpace(rawPath)) return;
                 try
                 {
-                    var cleaned = rawPath.Trim().Trim('"');
+                    var cleaned = rawPath.Trim().Trim('"').Trim();
+                    if (cleaned.Length == 0) return;
+
+                    // Only ever accept a real blender.exe: an MSI DisplayIcon (.ico under C:\Windows\Installer),
+                    // "Blender Launcher.exe", blender-launcher.exe or an uninstaller is mapped to a sibling blender.exe.
+                    string exe;
                     if (Directory.Exists(cleaned))
                     {
-                        var exeInDir = Path.Combine(cleaned, "blender.exe");
-                        if (File.Exists(exeInDir)) list.Add(Path.GetFullPath(exeInDir));
+                        exe = Path.Combine(cleaned, "blender.exe");
                     }
-                    else if (File.Exists(cleaned))
+                    else if (string.Equals(Path.GetFileName(cleaned), "blender.exe", StringComparison.OrdinalIgnoreCase))
                     {
-                        list.Add(Path.GetFullPath(cleaned));
+                        exe = cleaned;
                     }
+                    else
+                    {
+                        var parent = Path.GetDirectoryName(cleaned);
+                        exe = string.IsNullOrEmpty(parent) ? null : Path.Combine(parent, "blender.exe");
+                    }
+
+                    if (exe != null && File.Exists(exe)) list.Add(Path.GetFullPath(exe));
                 }
                 catch { }
             }
@@ -137,7 +167,9 @@ namespace CodeWalker.AI.Services
                             {
                                 using var sub = uninstall.OpenSubKey(subName);
                                 var name = sub?.GetValue("DisplayName") as string;
-                                if (string.IsNullOrWhiteSpace(name) || !name.Contains("Blender", StringComparison.OrdinalIgnoreCase))
+                                if (string.IsNullOrWhiteSpace(name) ||
+                                    !name.TrimStart().StartsWith("Blender", StringComparison.OrdinalIgnoreCase) ||
+                                    name.Contains("Launcher", StringComparison.OrdinalIgnoreCase))
                                     continue;
                                 TryAddCandidate(found, sub.GetValue("InstallLocation") as string);
                                 var icon = sub.GetValue("DisplayIcon") as string;
@@ -279,14 +311,16 @@ namespace CodeWalker.AI.Services
             if (!string.IsNullOrWhiteSpace(localFilePath))
             {
                 var fullLocal = security.ValidateFileSystemPath(localFilePath, mustExist: true);
+                var localLength = new FileInfo(fullLocal).Length;
+                if (localLength > security.MaxInspectionFileBytes)
+                    throw new InvalidOperationException($"File '{Path.GetFileName(fullLocal)}' is {localLength:N0} bytes, which exceeds the max inspection limit ({security.MaxInspectionFileBytes:N0} bytes).");
+                if (localLength < 16)
+                    throw new InvalidDataException($"File '{Path.GetFileName(fullLocal)}' is only {localLength} bytes and cannot be a GTA V asset.");
+
                 var packed = await File.ReadAllBytesAsync(fullLocal, ct).ConfigureAwait(false);
-                var buffer = packed;
-                var re = RpfFile.CreateResourceFileEntry(ref buffer, 0);
-                re.Name = Path.GetFileName(fullLocal);
-                re.NameLower = re.Name.ToLowerInvariant();
-                re.Path = fullLocal;
-                entry = re;
-                decompressedData = ResourceBuilder.Decompress(buffer);
+                // RSC7 resources are decompressed; headerless files (raw extracts, loose PSO .ymt, ...) become
+                // binary entries instead of being fed to the deflate decompressor.
+                (entry, decompressedData) = GtaAssetIntelligenceService.CreateVirtualEntryFromDisk(fullLocal, packed);
             }
             else
             {
@@ -318,7 +352,7 @@ namespace CodeWalker.AI.Services
 
                 // Generate ready-to-run Blender helper script
                 var scriptPath = Path.Combine(safeOutDir, "open_in_blender.py");
-                File.WriteAllText(scriptPath, BuildBlenderImportScript(xmlPath, objPath), new UTF8Encoding(false));
+                WriteGeneratedScript(scriptPath, BuildBlenderImportScript(xmlPath, objPath));
 
                 var companions = Directory.EnumerateFiles(safeOutDir, "*", SearchOption.AllDirectories)
                     .Where(f => !string.Equals(f, xmlPath, StringComparison.OrdinalIgnoreCase) &&
@@ -367,6 +401,14 @@ namespace CodeWalker.AI.Services
                     throw new NotSupportedException($"Unsupported CodeWalker XML filename '{fileName}'. Expected suffix like .ydr.xml, .ydd.xml, .yft.xml, .ybn.xml, or .ytd.xml.");
 
                 var targetName = fileName[..^trimLength];
+                var targetExt = Path.GetExtension(targetName);
+                if (!CompiledAssetExtensions.Contains(targetExt) ||
+                    (string.Equals(targetExt, ".dat", StringComparison.OrdinalIgnoreCase) && format is not (MetaFormat.Heightmap or MetaFormat.CacheFile)))
+                {
+                    throw new NotSupportedException(
+                        $"Refusing to compile '{fileName}' into '{targetName}': '{targetExt}' is not a GTA V asset type this tool writes " +
+                        "(expected e.g. .ydr/.ydd/.yft/.ybn/.ytd/.ymt/.ymap/.ytyp). Archives, executables and DLLs are never written.");
+                }
                 var inputStem = safeXml[..^trimLength];
                 inputStem = Path.Combine(
                     Path.GetDirectoryName(inputStem) ?? string.Empty,
@@ -387,8 +429,20 @@ namespace CodeWalker.AI.Services
                 try
                 {
                     var probe = assetIntel.AnalyzeAssetAsync(null, null, outputPath, ct).GetAwaiter().GetResult();
-                    validated = probe != null && probe.Identity != null;
-                    summary = $"Compiled & verified {probe.Identity.FormatCode} ({compiledBytes.Length:N0} bytes).";
+                    if (probe?.Identity == null)
+                    {
+                        summary = $"Compiled ({compiledBytes.Length:N0} bytes), but CodeWalker.Core could not identify the result.";
+                    }
+                    else
+                    {
+                        // Release builds of CodeWalker.Core swallow parse errors (Drawable/TextureDictionary == null),
+                        // so a successful AnalyzeAssetAsync alone proves nothing: check the parsed content too.
+                        var problems = FindCompiledContentProblems(probe);
+                        validated = problems.Count == 0;
+                        summary = validated
+                            ? $"Compiled & verified {probe.Identity.FormatCode} ({compiledBytes.Length:N0} bytes)."
+                            : $"Compiled {probe.Identity.FormatCode} ({compiledBytes.Length:N0} bytes), but re-parsing it with CodeWalker.Core found: {string.Join("; ", problems)}. Fix the XML before packing this file into an archive.";
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -414,7 +468,18 @@ namespace CodeWalker.AI.Services
             string sourcePath = null,
             CancellationToken ct = default)
         {
+            EnsureScriptSafePath(outputScriptPath, "output_script_path");
             var safeOut = security.ValidateFileSystemPath(outputScriptPath, mustExist: false);
+            if (!string.Equals(Path.GetExtension(safeOut), ".py", StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException($"output_script_path must be a .py file (got '{Path.GetFileName(safeOut)}'). Blender scripts are never written over archives, executables or DLLs.");
+
+            string safeSource = null;
+            if (!string.IsNullOrWhiteSpace(sourcePath))
+            {
+                EnsureScriptSafePath(sourcePath, "source_path");
+                safeSource = security.ValidateFileSystemPath(sourcePath, mustExist: false);
+            }
+
             var dir = Path.GetDirectoryName(safeOut);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
@@ -422,13 +487,13 @@ namespace CodeWalker.AI.Services
             var key = (template ?? "create_gta_prop_template").Trim().ToLowerInvariant();
             string code = key switch
             {
-                "import_sollumz_xml" => BuildBlenderImportScript(sourcePath ?? "model.ydr.xml", null),
+                "import_sollumz_xml" => BuildBlenderImportScript(safeSource ?? "model.ydr.xml", null),
                 "create_lod_decimate" => BuildLodDecimateScript(cleanName),
                 "export_sollumz_xml" => BuildExportScript(cleanName, Path.GetDirectoryName(safeOut) ?? "."),
                 _ => BuildGtaPropTemplateScript(cleanName)
             };
 
-            await File.WriteAllTextAsync(safeOut, code, new UTF8Encoding(false), ct).ConfigureAwait(false);
+            await WriteGeneratedScriptAsync(safeOut, code, ct).ConfigureAwait(false);
             var env = DetectBlenderEnvironment();
             var blenderBin = env.Installed ? $"\"{env.ExecutablePath}\"" : "blender";
 
@@ -466,33 +531,171 @@ namespace CodeWalker.AI.Services
 
             if (!string.IsNullOrWhiteSpace(safePath))
             {
-                if (safePath.EndsWith(".py", StringComparison.OrdinalIgnoreCase))
+                var ext = Path.GetExtension(safePath).ToLowerInvariant();
+                switch (ext)
                 {
-                    psi.ArgumentList.Add("--python");
-                    psi.ArgumentList.Add(safePath);
-                }
-                else if (safePath.EndsWith(".blend", StringComparison.OrdinalIgnoreCase))
-                {
-                    psi.ArgumentList.Add(safePath);
-                }
-                else if (safePath.EndsWith(".obj", StringComparison.OrdinalIgnoreCase))
-                {
-                    var tmpPy = Path.Combine(Path.GetTempPath(), "rpfwalker_open_obj_" + Guid.NewGuid().ToString("N")[..8] + ".py");
-                    File.WriteAllText(tmpPy, BuildBlenderImportScript(null, safePath), new UTF8Encoding(false));
-                    psi.ArgumentList.Add("--python");
-                    psi.ArgumentList.Add(tmpPy);
+                    case ".py":
+                        // Run a private copy of the verified bytes, so the file cannot be swapped between the
+                        // hash check and Blender reading it.
+                        psi.ArgumentList.Add("--python");
+                        psi.ArgumentList.Add(WriteTempScript("rpfwalker_run_", ReadVerifiedGeneratedScript(safePath)));
+                        break;
+                    case ".blend":
+                        psi.ArgumentList.Add(safePath);
+                        break;
+                    case ".obj":
+                        psi.ArgumentList.Add("--python");
+                        psi.ArgumentList.Add(WriteTempScript("rpfwalker_open_obj_", Utf8NoBom.GetBytes(BuildBlenderImportScript(null, safePath))));
+                        break;
+                    case ".xml":
+                        psi.ArgumentList.Add("--python");
+                        psi.ArgumentList.Add(WriteTempScript("rpfwalker_open_xml_", Utf8NoBom.GetBytes(BuildBlenderImportScript(safePath, null))));
+                        break;
+                    default:
+                        throw new NotSupportedException(
+                            $"model_open_in_blender opens .blend, .obj, CodeWalker/Sollumz .xml and Python scripts generated by RPF Walker; " +
+                            $"'{Path.GetFileName(safePath)}' is not supported. Convert binary assets with model_export_for_blender first.");
                 }
             }
 
-            var proc = Process.Start(psi);
+            using var proc = Process.Start(psi);
+            int? pid = null;
+            if (proc != null)
+            {
+                try { pid = proc.Id; } catch (InvalidOperationException) { }
+            }
+
             return new
             {
                 launched = proc != null,
-                pid = proc?.Id,
+                pid,
                 blenderPath = env.ExecutablePath,
                 sollumzInstalled = env.SollumzInstalled,
-                openedFile = safePath
+                openedFile = proc != null ? safePath : null
             };
+        }
+
+        private static List<string> FindCompiledContentProblems(AssetAnalysisDto probe)
+        {
+            var problems = new List<string>();
+            static bool TryGetCount(Dictionary<string, object> meta, string key, out long value)
+            {
+                value = 0;
+                if (meta == null || !meta.TryGetValue(key, out var raw) || raw == null) return false;
+                try
+                {
+                    value = Convert.ToInt64(raw, CultureInfo.InvariantCulture);
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
+            switch (probe.Identity.FormatCode)
+            {
+                case "YDR":
+                case "YDD":
+                case "YFT":
+                    if (TryGetCount(probe.Metadata, "meshCount", out var meshes) && meshes <= 0) problems.Add("0 meshes");
+                    if (TryGetCount(probe.Metadata, "vertexCount", out var verts) && verts <= 0) problems.Add("0 vertices");
+                    break;
+                case "YTD":
+                    if (TryGetCount(probe.Metadata, "textureCount", out var textures) && textures <= 0) problems.Add("0 textures");
+                    break;
+            }
+            return problems;
+        }
+
+        /// <summary>Rejects path characters that would let a value break out of a generated Python string.</summary>
+        private static void EnsureScriptSafePath(string path, string argumentName)
+        {
+            if (path != null && path.IndexOfAny(new[] { '"', '\r', '\n', '\0' }) >= 0)
+                throw new ArgumentException($"{argumentName} contains a quote or line break, which is not allowed in paths used by generated Blender scripts.", argumentName);
+        }
+
+        /// <summary>
+        /// Emits a Python 3 string literal (ASCII-only, every quote/backslash/control/non-ASCII character escaped),
+        /// so no path or name can terminate the literal and inject code into a generated script.
+        /// </summary>
+        internal static string PyStr(string value)
+        {
+            var sb = new StringBuilder("\"");
+            foreach (var rune in (value ?? string.Empty).EnumerateRunes())
+            {
+                var v = rune.Value;
+                if (v == '\\') sb.Append("\\\\");
+                else if (v == '"') sb.Append("\\\"");
+                else if (v < 0x20 || v == 0x7F) sb.Append("\\x").Append(v.ToString("x2", CultureInfo.InvariantCulture));
+                else if (v > 0xFFFF) sb.Append("\\U").Append(v.ToString("x8", CultureInfo.InvariantCulture));
+                else if (v > 0x7E) sb.Append("\\u").Append(v.ToString("x4", CultureInfo.InvariantCulture));
+                else sb.Append((char)v);
+            }
+            return sb.Append('"').ToString();
+        }
+
+        private static string Sha256Hex(byte[] data) => Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+
+        private static void WriteGeneratedScript(string path, string code)
+        {
+            var bytes = Utf8NoBom.GetBytes(code);
+            File.WriteAllBytes(path, bytes);
+            GeneratedScripts[Path.GetFullPath(path)] = Sha256Hex(bytes);
+        }
+
+        private static async Task WriteGeneratedScriptAsync(string path, string code, CancellationToken ct)
+        {
+            var bytes = Utf8NoBom.GetBytes(code);
+            await File.WriteAllBytesAsync(path, bytes, ct).ConfigureAwait(false);
+            GeneratedScripts[Path.GetFullPath(path)] = Sha256Hex(bytes);
+        }
+
+        private static byte[] ReadVerifiedGeneratedScript(string fullPath)
+        {
+            var key = Path.GetFullPath(fullPath);
+            if (!GeneratedScripts.TryGetValue(key, out var expected))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Refusing to run '{key}' in Blender: model_open_in_blender only runs Python scripts generated in this session by " +
+                    "model_generate_blender_script or model_export_for_blender. Open the script manually in Blender if you trust it.");
+            }
+
+            var bytes = File.ReadAllBytes(key);
+            if (!string.Equals(Sha256Hex(bytes), expected, StringComparison.Ordinal))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Refusing to run '{key}' in Blender: the script was modified after RPF Walker generated it. " +
+                    "Regenerate it with model_generate_blender_script, or open it manually in Blender if you trust the changes.");
+            }
+            return bytes;
+        }
+
+        private static string GetTempScriptDirectory()
+        {
+            var dir = Path.Combine(Path.GetTempPath(), "RPFWalker", "blender-scripts");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var cutoff = DateTime.UtcNow.AddDays(-1);
+                foreach (var file in Directory.EnumerateFiles(dir, "*.py"))
+                {
+                    try
+                    {
+                        if (File.GetLastWriteTimeUtc(file) < cutoff) File.Delete(file);
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return dir;
+        }
+
+        private static string WriteTempScript(string prefix, byte[] bytes)
+        {
+            var path = Path.Combine(GetTempScriptDirectory(), prefix + Guid.NewGuid().ToString("N")[..8] + ".py");
+            File.WriteAllBytes(path, bytes);
+            return path;
         }
 
         public async Task<GtaModelBudgetReportDto> ValidateGtaModelBudgetAsync(
@@ -595,17 +798,25 @@ namespace CodeWalker.AI.Services
         private static string SanitizeObjId(string s) =>
             string.IsNullOrWhiteSpace(s) ? "unnamed" : new string(s.Select(c => char.IsLetterOrDigit(c) || c == '_' ? c : '_').ToArray());
 
+        private const string PyHasOpHelper =
+@"def _has_op(mod, name):
+    # bpy.ops.<anything> is a lazy proxy, so hasattr() is always True; dir() lists only registered operators.
+    try:
+        return name in dir(getattr(bpy.ops, mod))
+    except Exception:
+        return False
+";
+
         private static string BuildBlenderImportScript(string xmlPath, string objPath)
         {
-            var escapedXml = (xmlPath ?? string.Empty).Replace("\\", "\\\\");
-            var escapedObj = (objPath ?? string.Empty).Replace("\\", "\\\\");
             return
 $@"# Generated by RPFWalker Model Workshop
 import bpy, os
 
-xml_path = r""{escapedXml}""
-obj_path = r""{escapedObj}""
+xml_path = {PyStr(xmlPath)}
+obj_path = {PyStr(objPath)}
 
+{PyHasOpHelper}
 def _rpfwalker_focus_viewport(label):
     try:
         if bpy.context.workspace:
@@ -631,21 +842,30 @@ def _rpfwalker_focus_viewport(label):
     except Exception as ex:
         print(""[RPFWalker] Viewport focus notice:"", ex)
 
-if xml_path and os.path.exists(xml_path) and hasattr(bpy.ops, ""sollumz"") and hasattr(bpy.ops.sollumz, ""import_assets""):
-    _rpfwalker_focus_viewport(f""импорт {{os.path.basename(xml_path)}} через Sollumz..."")
-    bpy.ops.sollumz.import_assets(directory=os.path.dirname(xml_path), files=[{{""name"": os.path.basename(xml_path)}}])
-    _rpfwalker_focus_viewport(f""импортировано {{os.path.basename(xml_path)}} (Sollumz)"")
-    print(""[RPFWalker] Imported CodeWalker XML via Sollumz:"", xml_path)
-elif obj_path and os.path.exists(obj_path):
-    _rpfwalker_focus_viewport(f""импорт {{os.path.basename(obj_path)}}..."")
-    if hasattr(bpy.ops.wm, ""obj_import""):
-        bpy.ops.wm.obj_import(filepath=obj_path)
+_imported = False
+if xml_path and os.path.exists(xml_path) and _has_op(""sollumz"", ""import_assets""):
+    try:
+        _rpfwalker_focus_viewport(f""импорт {{os.path.basename(xml_path)}} через Sollumz..."")
+        bpy.ops.sollumz.import_assets(directory=os.path.dirname(xml_path), files=[{{""name"": os.path.basename(xml_path)}}])
+        _rpfwalker_focus_viewport(f""импортировано {{os.path.basename(xml_path)}} (Sollumz)"")
+        print(""[RPFWalker] Imported CodeWalker XML via Sollumz:"", xml_path)
+        _imported = True
+    except (AttributeError, RuntimeError) as ex:
+        print(""[RPFWalker] Sollumz import failed, trying OBJ fallback:"", ex)
+elif xml_path and os.path.exists(xml_path):
+    print(""[RPFWalker] Sollumz addon is not installed/enabled; cannot import CodeWalker XML directly:"", xml_path)
+
+if not _imported:
+    if obj_path and os.path.exists(obj_path):
+        _rpfwalker_focus_viewport(f""импорт {{os.path.basename(obj_path)}}..."")
+        if _has_op(""wm"", ""obj_import""):
+            bpy.ops.wm.obj_import(filepath=obj_path)
+        else:
+            bpy.ops.import_scene.obj(filepath=obj_path)
+        _rpfwalker_focus_viewport(f""импортировано {{os.path.basename(obj_path)}}"")
+        print(""[RPFWalker] Imported Wavefront OBJ (install Sollumz for native .ydr.xml/.yft.xml support):"", obj_path)
     else:
-        bpy.ops.import_scene.obj(filepath=obj_path)
-    _rpfwalker_focus_viewport(f""импортировано {{os.path.basename(obj_path)}}"")
-    print(""[RPFWalker] Imported Wavefront OBJ (install Sollumz for native .ydr.xml/.yft.xml support):"", obj_path)
-else:
-    print(""[RPFWalker] Neither Sollumz XML nor OBJ file could be imported."")
+        print(""[RPFWalker] Neither Sollumz XML nor OBJ file could be imported."")
 ";
         }
 
@@ -653,6 +873,7 @@ else:
 $@"# Generated by RPFWalker Model Workshop — GTA V Prop Starter Template
 import bpy
 
+{PyHasOpHelper}
 # Clear default scene objects
 bpy.ops.object.select_all(action='SELECT')
 bpy.ops.object.delete(use_global=False)
@@ -660,7 +881,7 @@ bpy.ops.object.delete(use_global=False)
 # Create starter mesh at GTA V metric scale (1 Blender unit = 1 GTA V meter)
 bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.5))
 obj = bpy.context.active_object
-obj.name = ""{propName}""
+obj.name = {PyStr(propName)}
 
 # Ensure UV map and vertex color attribute required by GTA V shaders
 mesh = obj.data
@@ -670,15 +891,20 @@ if not mesh.color_attributes:
     mesh.color_attributes.new(name=""Color 1"", type='BYTE_COLOR', domain='CORNER')
 
 # Create base material
-mat = bpy.data.materials.new(name=""{propName}_default_mat"")
+mat = bpy.data.materials.new(name={PyStr(propName + "_default_mat")})
 mat.use_nodes = True
 obj.data.materials.append(mat)
 
 # If Sollumz is installed, convert directly to a GTA V Drawable (.ydr)
-if hasattr(bpy.ops, ""sollumz"") and hasattr(bpy.ops.sollumz, ""converttodrawable""):
-    bpy.ops.sollumz.converttodrawable()
-    print(""[RPFWalker] Created Sollumz GTA V Drawable template:"", obj.name)
-else:
+_converted = False
+if _has_op(""sollumz"", ""converttodrawable""):
+    try:
+        bpy.ops.sollumz.converttodrawable()
+        print(""[RPFWalker] Created Sollumz GTA V Drawable template:"", obj.name)
+        _converted = True
+    except (AttributeError, RuntimeError) as ex:
+        print(""[RPFWalker] Sollumz drawable conversion failed:"", ex)
+if not _converted:
     print(""[RPFWalker] Created starter GTA V prop mesh. Install Sollumz to convert & export as .ydr.xml."")
 ";
 
@@ -693,9 +919,9 @@ if not src or src.type != 'MESH':
 for suffix, ratio in [(""med"", 0.50), (""low"", 0.25), (""vlow"", 0.10)]:
     dup = src.copy()
     dup.data = src.data.copy()
-    dup.name = f""{modelName}_{{suffix}}""
+    dup.name = {PyStr(modelName)} + ""_"" + suffix
     bpy.context.collection.objects.link(dup)
-    mod = dup.modifiers.new(name=f""Decimate_{{suffix}}"", type='DECIMATE')
+    mod = dup.modifiers.new(name=""Decimate_"" + suffix, type='DECIMATE')
     mod.ratio = ratio
     bpy.context.view_layer.objects.active = dup
     bpy.ops.object.modifier_apply(modifier=mod.name)
@@ -704,21 +930,31 @@ for suffix, ratio in [(""med"", 0.50), (""low"", 0.25), (""vlow"", 0.10)]:
 
         private static string BuildExportScript(string modelName, string outDir)
         {
-            var escapedDir = (outDir ?? ".").Replace("\\", "\\\\");
             return
 $@"# Generated by RPFWalker Model Workshop — Export for RPFWalker
 import bpy, os
 
-out_dir = r""{escapedDir}""
+{PyHasOpHelper}
+out_dir = {PyStr(outDir ?? ".")}
 os.makedirs(out_dir, exist_ok=True)
-if hasattr(bpy.ops, ""sollumz"") and hasattr(bpy.ops.sollumz, ""export_assets""):
-    bpy.ops.sollumz.export_assets(directory=out_dir)
-    print(""[RPFWalker] Exported Sollumz XML to:"", out_dir)
-else:
-    out_obj = os.path.join(out_dir, ""{modelName}.obj"")
-    if hasattr(bpy.ops.wm, ""obj_export""):
+_exported = False
+if _has_op(""sollumz"", ""export_assets""):
+    try:
+        bpy.ops.sollumz.export_assets(directory=out_dir)
+        print(""[RPFWalker] Exported Sollumz XML to:"", out_dir)
+        _exported = True
+    except (AttributeError, RuntimeError) as ex:
+        print(""[RPFWalker] Sollumz export failed, falling back to OBJ:"", ex)
+if not _exported:
+    out_obj = os.path.join(out_dir, {PyStr((modelName ?? "model") + ".obj")})
+    if _has_op(""wm"", ""obj_export""):
         bpy.ops.wm.obj_export(filepath=out_obj)
-    print(""[RPFWalker] Exported OBJ to:"", out_obj)
+        print(""[RPFWalker] Exported OBJ to:"", out_obj)
+    elif _has_op(""export_scene"", ""obj""):
+        bpy.ops.export_scene.obj(filepath=out_obj)
+        print(""[RPFWalker] Exported OBJ to:"", out_obj)
+    else:
+        print(""[RPFWalker] No OBJ exporter is available in this Blender build."")
 ";
         }
     }

@@ -32,6 +32,8 @@ namespace CodeWalker.AI.Mcp
             WriteIndented = false
         };
 
+        private static readonly JsonElement EmptyArguments = JsonDocument.Parse("{}").RootElement.Clone();
+
         private static readonly JsonSerializerOptions PrettyJsonOptions = new JsonSerializerOptions
         {
             WriteIndented = true
@@ -43,6 +45,8 @@ namespace CodeWalker.AI.Mcp
         private readonly McpSecurityPolicy security;
         private readonly OperationLogService opLog;
         private readonly Func<bool> liveGuiCheck;
+        private readonly Func<CancellationToken, Task<bool>> liveGuiProbe;
+        private readonly ConcurrentDictionary<string, CancellationTokenSource> inFlightRequests = new(StringComparer.Ordinal);
         private bool initialized;
         private string logLevel = "info";
 
@@ -51,11 +55,40 @@ namespace CodeWalker.AI.Mcp
         public bool IsInitialized => initialized;
         public event Action<McpActivityEvent> ToolActivityChanged;
 
-        public McpServerEngine(McpSecurityPolicy security, OperationLogService opLog, Func<bool> liveGuiCheck = null)
+        public McpServerEngine(
+            McpSecurityPolicy security,
+            OperationLogService opLog,
+            Func<bool> liveGuiCheck = null,
+            Func<CancellationToken, Task<bool>> liveGuiProbe = null)
         {
             this.security = security ?? throw new ArgumentNullException(nameof(security));
             this.opLog = opLog ?? throw new ArgumentNullException(nameof(opLog));
             this.liveGuiCheck = liveGuiCheck;
+            this.liveGuiProbe = liveGuiProbe;
+        }
+
+        /// <summary>
+        /// The cached "connected" flag goes false after any transient pipe hiccup (GUI busy, restart, a lost
+        /// fire-and-forget activity report). Re-probe instead of rejecting every following tool call with
+        /// "GUI is not connected" while the GUI is alive.
+        /// </summary>
+        private async Task<bool> IsGuiAliveAsync(CancellationToken ct)
+        {
+            if (liveGuiCheck == null && liveGuiProbe == null) return true;
+            if (liveGuiCheck != null && liveGuiCheck()) return true;
+            if (liveGuiProbe == null) return false;
+            try
+            {
+                return await liveGuiProbe(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public void RegisterTool(McpToolDefinition tool)
@@ -129,7 +162,7 @@ namespace CodeWalker.AI.Mcp
 
             try
             {
-                if (liveGuiCheck != null && !liveGuiCheck())
+                if (!await IsGuiAliveAsync(ct).ConfigureAwait(false))
                 {
                     throw new InvalidOperationException(
                         "RPF Walker GUI is not connected. MCP requires an active RPF Walker.exe GUI session (headless=false).");
@@ -138,7 +171,7 @@ namespace CodeWalker.AI.Mcp
                 ValidateRequiredArguments(tool, arguments);
 
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Max(5, security.DefaultToolTimeoutSeconds)));
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(GetEffectiveTimeoutSeconds(tool)));
 
                 var detail = ExtractActivityDetail(arguments);
                 NotifyActivity(new McpActivityEvent
@@ -183,13 +216,16 @@ namespace CodeWalker.AI.Mcp
             {
                 sw.Stop();
                 opLog.Record("mcp", tool.Name, actor, false, sw.ElapsedMilliseconds, "Cancelled by caller", "Operation cancelled");
+                // Without a terminal event the GUI activity banner stayed on "running ..." forever.
+                NotifyActivity(new McpActivityEvent { ToolName = tool.Name, Phase = "error", Detail = "cancelled", Success = false, DurationMs = sw.ElapsedMilliseconds, Source = actor });
                 throw;
             }
             catch (OperationCanceledException)
             {
                 sw.Stop();
-                var msg = $"Tool '{tool.Name}' timed out after {security.DefaultToolTimeoutSeconds}s.";
+                var msg = $"Tool '{tool.Name}' timed out after {GetEffectiveTimeoutSeconds(tool)}s.";
                 opLog.Record("mcp", tool.Name, actor, false, sw.ElapsedMilliseconds, "Timed out", msg);
+                NotifyActivity(new McpActivityEvent { ToolName = tool.Name, Phase = "error", Detail = msg, Success = false, DurationMs = sw.ElapsedMilliseconds, Source = actor });
                 return BuildToolError(msg);
             }
             catch (Exception ex)
@@ -207,6 +243,34 @@ namespace CodeWalker.AI.Mcp
                 });
                 return BuildToolError(ex.Message);
             }
+        }
+
+        /// <summary>
+        /// Tools that stream whole archives (2+ GB x64e.rpf: backup copy + SHA-256, ArchiveFix, re-validation,
+        /// mods\ copies) or drive Blender cannot finish inside the 60 s interactive default; hitting that
+        /// timeout used to cancel archive_apply_plan half-way and roll a successful edit back.
+        /// </summary>
+        public const int LongRunningToolTimeoutSeconds = 30 * 60;
+
+        private static readonly HashSet<string> LongRunningTools = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "archive_apply_plan", "archive_create_backup", "archive_restore_backup", "archive_repair_execute",
+            "archive_convert_encryption", "archive_diagnose", "archive_validate", "archive_get_errors",
+            "archive_create_recovery_plan", "archive_repair_preview", "archive_create_change_plan",
+            "mods_prepare_archive", "rpf_open_archive", "rpf_validate_archive", "rpf_analyze_archive",
+            "rpf_extract_directory", "rpf_export_metadata", "rpf_compare_entries", "agent_delegate_task",
+            "model_export_for_blender", "model_import_from_xml", "texture_find_unused", "texture_find_missing",
+            "texture_find_similar", "gta_find_references", "gta_find_dependencies"
+        };
+
+        public int GetEffectiveTimeoutSeconds(McpToolDefinition tool)
+        {
+            var baseline = Math.Max(5, security.DefaultToolTimeoutSeconds);
+            if (tool == null) return baseline;
+            if (tool.TimeoutSeconds > 0) return Math.Max(5, tool.TimeoutSeconds);
+            if (tool.AccessLevel >= ToolAccessLevel.WriteArchive || LongRunningTools.Contains(tool.Name))
+                return Math.Max(baseline, LongRunningToolTimeoutSeconds);
+            return baseline;
         }
 
         private void NotifyActivity(McpActivityEvent ev)
@@ -236,7 +300,12 @@ namespace CodeWalker.AI.Mcp
             return await res.Reader(ct).ConfigureAwait(false);
         }
 
-        public async Task<string> HandleRawJsonRpcAsync(string rawJson, string transportAuthToken = null, CancellationToken ct = default)
+        /// <summary>
+        /// Handles one JSON-RPC message. <paramref name="cancellationScope"/> (e.g. "stdio") enables
+        /// notifications/cancelled for requests from that single client; HTTP passes null because request ids are
+        /// only unique per client and several HTTP clients may share the endpoint.
+        /// </summary>
+        public async Task<string> HandleRawJsonRpcAsync(string rawJson, string transportAuthToken = null, CancellationToken ct = default, string cancellationScope = null)
         {
             JsonRpcRequest req;
             try
@@ -277,6 +346,16 @@ namespace CodeWalker.AI.Mcp
                 });
             }
 
+            CancellationTokenSource requestCts = null;
+            string inFlightKey = null;
+            if (!isNotification && cancellationScope != null && req.Method is "tools/call" or "resources/read" or "prompts/get")
+            {
+                requestCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                inFlightKey = cancellationScope + "|" + req.Id.Value.GetRawText();
+                inFlightRequests[inFlightKey] = requestCts;
+                ct = requestCts.Token;
+            }
+
             try
             {
                 object result = null;
@@ -308,6 +387,13 @@ namespace CodeWalker.AI.Mcp
                         return null;
 
                     case "notifications/cancelled":
+                        if (cancellationScope != null &&
+                            req.Params.HasValue && req.Params.Value.ValueKind == JsonValueKind.Object &&
+                            req.Params.Value.TryGetProperty("requestId", out var cancelledId) &&
+                            inFlightRequests.TryGetValue(cancellationScope + "|" + cancelledId.GetRawText(), out var cancelCts))
+                        {
+                            try { cancelCts.Cancel(); } catch (ObjectDisposedException) { }
+                        }
                         return null;
 
                     case "ping":
@@ -350,7 +436,7 @@ namespace CodeWalker.AI.Mcp
 
                         var argsEl = p.TryGetProperty("arguments", out var a) && a.ValueKind == JsonValueKind.Object
                             ? a
-                            : JsonDocument.Parse("{}").RootElement;
+                            : EmptyArguments;
                         result = await ExecuteToolAsync(toolName, argsEl, "mcp-client", null, ct).ConfigureAwait(false);
                         break;
                     }
@@ -381,7 +467,14 @@ namespace CodeWalker.AI.Mcp
                                 Error = new JsonRpcError { Code = -32602, Message = $"Resource not found: '{uri}'." }
                             });
                         }
-                        var data = await res.Reader(ct).ConfigureAwait(false);
+                        object data;
+                        using (var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                        {
+                            // Resource readers call into the GUI bridge (status, active archive, viewer state); a busy
+                            // UI thread must not block the caller for the pipe's 10-minute response timeout.
+                            readTimeout.CancelAfter(TimeSpan.FromSeconds(Math.Max(5, security.DefaultToolTimeoutSeconds)));
+                            data = await res.Reader(readTimeout.Token).ConfigureAwait(false);
+                        }
                         var serialized = data is string s ? s : JsonSerializer.Serialize(data, PrettyJsonOptions);
                         result = new
                         {
@@ -434,7 +527,12 @@ namespace CodeWalker.AI.Mcp
                                     : prop.Value.GetRawText();
                             }
                         }
-                        var text = await prompt.Builder(dict, ct).ConfigureAwait(false);
+                        string text;
+                        using (var buildTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                        {
+                            buildTimeout.CancelAfter(TimeSpan.FromSeconds(Math.Max(5, security.DefaultToolTimeoutSeconds)));
+                            text = await prompt.Builder(dict, buildTimeout.Token).ConfigureAwait(false);
+                        }
                         result = new
                         {
                             description = prompt.Description,
@@ -484,6 +582,12 @@ namespace CodeWalker.AI.Mcp
                     Error = new JsonRpcError { Code = -32002, Message = ex.Message }
                 });
             }
+            catch (OperationCanceledException) when (requestCts != null && requestCts.IsCancellationRequested)
+            {
+                // Cancelled by the client (notifications/cancelled) or transport shutdown: per MCP the server
+                // does not answer a cancelled request.
+                return null;
+            }
             catch (Exception ex)
             {
                 if (isNotification) return null;
@@ -493,7 +597,19 @@ namespace CodeWalker.AI.Mcp
                     Error = new JsonRpcError { Code = -32603, Message = ex.Message }
                 });
             }
+            finally
+            {
+                if (inFlightKey != null)
+                {
+                    inFlightRequests.TryRemove(new KeyValuePair<string, CancellationTokenSource>(inFlightKey, requestCts));
+                    requestCts.Dispose();
+                }
+            }
         }
+
+        /// <summary>Methods that may run for a long time and are dispatched concurrently by the STDIO transport.</summary>
+        internal static bool IsConcurrentMethod(string method) =>
+            method is "tools/call" or "resources/read" or "prompts/get";
 
         private static void ValidateRequiredArguments(McpToolDefinition tool, JsonElement arguments)
         {
@@ -571,8 +687,14 @@ namespace CodeWalker.AI.Mcp
 
         public async Task RunAsync(Stream input, Stream output, TextWriter stderr, CancellationToken ct = default)
         {
-            using var reader = new StreamReader(input, new UTF8Encoding(false), false, 65536, leaveOpen: true);
+            // Byte-level framing: Content-Length is a BYTE count. Reading it as chars through a StreamReader
+            // over-read into the next frame whenever the JSON contained non-ASCII text (e.g. Cyrillic paths),
+            // corrupting the stream and hanging the client.
+            var frames = new McpStdioFrameReader(input);
             using var writer = new StreamWriter(output, new UTF8Encoding(false), 65536, leaveOpen: true) { AutoFlush = true };
+            var utf8 = new UTF8Encoding(false);
+            var writeLock = new SemaphoreSlim(1, 1);
+            var pending = new ConcurrentDictionary<Task, byte>();
 
             stderr?.WriteLine($"[rpfwalker-mcp] STDIO transport listening (protocol {McpServerEngine.ProtocolVersion}, readOnly={engine.Security.ReadOnlyMode})");
 
@@ -582,7 +704,7 @@ namespace CodeWalker.AI.Mcp
                 bool useContentLength = false;
                 try
                 {
-                    var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                    var line = await frames.ReadLineAsync(ct).ConfigureAwait(false);
                     if (line == null) break;
                     if (string.IsNullOrWhiteSpace(line)) continue;
 
@@ -590,7 +712,7 @@ namespace CodeWalker.AI.Mcp
                     {
                         useContentLength = true;
                         var lenStr = line["Content-Length:".Length..].Trim();
-                        if (!int.TryParse(lenStr, out var contentLength) || contentLength <= 0 || contentLength > 16 * 1024 * 1024)
+                        if (!int.TryParse(lenStr, out var contentLength) || contentLength <= 0 || contentLength > McpStdioFrameReader.MaxFrameBytes)
                         {
                             stderr?.WriteLine("[rpfwalker-mcp] Invalid Content-Length header: " + line);
                             continue;
@@ -599,19 +721,13 @@ namespace CodeWalker.AI.Mcp
                         // Consume remaining headers until empty line
                         while (true)
                         {
-                            var headerLine = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                            var headerLine = await frames.ReadLineAsync(ct).ConfigureAwait(false);
                             if (headerLine == null || headerLine.Length == 0) break;
                         }
 
-                        var buffer = new char[contentLength];
-                        var readTotal = 0;
-                        while (readTotal < contentLength)
-                        {
-                            var n = await reader.ReadAsync(buffer, readTotal, contentLength - readTotal).ConfigureAwait(false);
-                            if (n <= 0) break;
-                            readTotal += n;
-                        }
-                        payload = new string(buffer, 0, readTotal);
+                        var body = await frames.ReadExactlyAsync(contentLength, ct).ConfigureAwait(false);
+                        if (body == null) break;
+                        payload = utf8.GetString(body);
                     }
                     else
                     {
@@ -622,13 +738,57 @@ namespace CodeWalker.AI.Mcp
                 {
                     break;
                 }
+                catch (InvalidDataException ex)
+                {
+                    stderr?.WriteLine("[rpfwalker-mcp] " + ex.Message);
+                    continue;
+                }
 
-                var responseJson = await engine.HandleRawJsonRpcAsync(payload, transportAuthToken, ct).ConfigureAwait(false);
-                if (string.IsNullOrEmpty(responseJson)) continue;
+                // Long calls (tools/call, resources/read, prompts/get) run concurrently so that ping, further
+                // tool calls and notifications/cancelled are still read while e.g. a 2 GB archive_apply_plan runs.
+                // Everything else is answered inline, in order.
+                var framed = useContentLength;
+                var message = payload;
+                if (McpServerEngine.IsConcurrentMethod(PeekMethod(message)))
+                {
+                    var task = Task.Run(() => HandleAndWriteAsync(message, framed, writer, writeLock, utf8, stderr, ct));
+                    pending[task] = 0;
+                    _ = task.ContinueWith(t => pending.TryRemove(t, out _), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                }
+                else
+                {
+                    await HandleAndWriteAsync(message, framed, writer, writeLock, utf8, stderr, ct).ConfigureAwait(false);
+                }
+            }
 
+            // stdin closed: let in-flight calls finish writing their answers (bounded, the client may be gone).
+            var inFlight = pending.Keys.ToArray();
+            if (inFlight.Length > 0)
+            {
+                await Task.WhenAny(Task.WhenAll(inFlight), Task.Delay(TimeSpan.FromSeconds(ct.IsCancellationRequested ? 2 : 30))).ConfigureAwait(false);
+            }
+        }
+
+        private async Task HandleAndWriteAsync(string payload, bool useContentLength, StreamWriter writer, SemaphoreSlim writeLock, UTF8Encoding utf8, TextWriter stderr, CancellationToken ct)
+        {
+            string responseJson;
+            try
+            {
+                responseJson = await engine.HandleRawJsonRpcAsync(payload, transportAuthToken, ct, "stdio").ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                stderr?.WriteLine("[rpfwalker-mcp] Request failed: " + ex.Message);
+                return;
+            }
+            if (string.IsNullOrEmpty(responseJson)) return;
+
+            await writeLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            try
+            {
                 if (useContentLength)
                 {
-                    var byteLen = Encoding.UTF8.GetByteCount(responseJson);
+                    var byteLen = utf8.GetByteCount(responseJson);
                     await writer.WriteAsync($"Content-Length: {byteLen}\r\n\r\n{responseJson}").ConfigureAwait(false);
                 }
                 else
@@ -636,6 +796,124 @@ namespace CodeWalker.AI.Mcp
                     await writer.WriteLineAsync(responseJson).ConfigureAwait(false);
                 }
             }
+            catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException)
+            {
+                stderr?.WriteLine("[rpfwalker-mcp] Could not write response: " + ex.Message);
+            }
+            finally
+            {
+                writeLock.Release();
+            }
+        }
+
+        private static string PeekMethod(string payload)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(payload);
+                return doc.RootElement.ValueKind == JsonValueKind.Object &&
+                       doc.RootElement.TryGetProperty("method", out var m) && m.ValueKind == JsonValueKind.String
+                    ? m.GetString()
+                    : null;
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+    }
+
+    /// <summary>Minimal buffered byte reader for STDIO MCP frames (newline-delimited JSON or Content-Length).</summary>
+    internal sealed class McpStdioFrameReader
+    {
+        public const int MaxFrameBytes = 16 * 1024 * 1024;
+
+        private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false);
+        private readonly Stream input;
+        private readonly byte[] buffer = new byte[65536];
+        private int pos;
+        private int len;
+
+        public McpStdioFrameReader(Stream input)
+        {
+            this.input = input ?? throw new ArgumentNullException(nameof(input));
+        }
+
+        private async Task<bool> FillAsync(CancellationToken ct)
+        {
+            pos = 0;
+            len = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false);
+            return len > 0;
+        }
+
+        /// <summary>Reads one LF-terminated line (CR stripped) as UTF-8; null at end of stream.</summary>
+        public async Task<string> ReadLineAsync(CancellationToken ct)
+        {
+            MemoryStream acc = null;
+            while (true)
+            {
+                if (pos >= len && !await FillAsync(ct).ConfigureAwait(false))
+                {
+                    return acc == null || acc.Length == 0 ? null : Decode(acc.ToArray());
+                }
+
+                var idx = Array.IndexOf(buffer, (byte)'\n', pos, len - pos);
+                if (idx >= 0)
+                {
+                    string line;
+                    if (acc == null)
+                    {
+                        line = Decode(buffer.AsSpan(pos, idx - pos).ToArray());
+                    }
+                    else
+                    {
+                        acc.Write(buffer, pos, idx - pos);
+                        line = Decode(acc.ToArray());
+                    }
+                    pos = idx + 1;
+                    return line;
+                }
+
+                acc ??= new MemoryStream();
+                acc.Write(buffer, pos, len - pos);
+                pos = len;
+                if (acc.Length > MaxFrameBytes)
+                {
+                    // Drop the oversized line entirely instead of growing without bound.
+                    while (true)
+                    {
+                        if (pos >= len && !await FillAsync(ct).ConfigureAwait(false)) return null;
+                        var nl = Array.IndexOf(buffer, (byte)'\n', pos, len - pos);
+                        if (nl >= 0) { pos = nl + 1; break; }
+                        pos = len;
+                    }
+                    throw new InvalidDataException($"STDIO frame exceeds {MaxFrameBytes} bytes and was dropped.");
+                }
+            }
+        }
+
+        /// <summary>Reads exactly <paramref name="count"/> bytes; null if the stream ends first.</summary>
+        public async Task<byte[]> ReadExactlyAsync(int count, CancellationToken ct)
+        {
+            var result = new byte[count];
+            var written = 0;
+            while (written < count)
+            {
+                if (pos >= len && !await FillAsync(ct).ConfigureAwait(false)) return null;
+                var take = Math.Min(count - written, len - pos);
+                Buffer.BlockCopy(buffer, pos, result, written, take);
+                pos += take;
+                written += take;
+            }
+            return result;
+        }
+
+        private static string Decode(byte[] bytes)
+        {
+            var n = bytes.Length;
+            if (n > 0 && bytes[n - 1] == (byte)'\r') n--;
+            var start = n >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0; // tolerate a UTF-8 BOM
+            return Utf8.GetString(bytes, start, n - start);
         }
     }
 }

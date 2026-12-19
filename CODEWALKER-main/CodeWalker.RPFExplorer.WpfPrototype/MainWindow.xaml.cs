@@ -174,6 +174,7 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
             RebuildRootTabs();
             RebuildPinnedPanel();
             if (currentNode != null) RebuildBreadcrumb(currentNode);
+            SyncAiGtaContext();
             RefreshFileListViewAsync("Настройки применены");
         }
 
@@ -469,6 +470,7 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
                 settings.GtaPath = gtaPath;
                 settings.GtaGen9 = isGen9;
                 try { settings.Save(); } catch (Exception ex) { AppLog.Write("GTA SETTINGS SAVE FAIL: " + ex); }
+                SyncAiGtaContext();
             }
 
             var root = await Task.Run(() => RpfNode.FromPhysicalDirectory(gtaPath, "GTA V"));
@@ -2251,6 +2253,7 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
                 !File.Exists(Path.Combine(dialog.FolderName, "GTA5.exe"));
             settings.AddDefaultDlcPacksFavorite(dialog.FolderName);
             settings.Save();
+            SyncAiGtaContext();
             var root = await Task.Run(() => RpfNode.FromPhysicalDirectory(dialog.FolderName, "GTA V"));
             suppressTreeSelection = true;
             try
@@ -7498,6 +7501,13 @@ namespace CodeWalker.RpfExplorer.WpfPrototype
         {
             StatusText.Text = title;
             AppLog.Write(title + ": " + exception);
+            if (bridgeOperationDepth > 0)
+            {
+                // Started by an MCP/AI bridge call: a modal dialog would block the awaited operation (and the
+                // tool call) until a human clicks OK. Report the error to the caller instead.
+                lastBridgeOperationError = new InvalidOperationException(title + ": " + exception.Message, exception);
+                return;
+            }
             MessageBox.Show(this, exception.Message + "\n\nЛог:\n" + AppLog.Path, title, MessageBoxButton.OK, MessageBoxImage.Error);
         }
 

@@ -44,41 +44,100 @@ namespace CodeWalker.AI.Mcp
             for (var offset = 0; offset < 16; offset++)
             {
                 var candidate = preferredPort + offset;
-                var l = new HttpListener();
-                l.Prefixes.Add($"http://127.0.0.1:{candidate}/");
-                try
-                {
-                    l.Start();
-                    listener = l;
-                    Port = candidate;
-                    listenTask = Task.Run(ListenLoopAsync);
-                    return true;
-                }
-                catch
-                {
-                    try { l.Close(); } catch { }
-                }
+                // Only IP-bound loopback prefixes. A host-name prefix such as http://localhost:port/ makes HTTP.sys
+                // listen on EVERY interface and route by Host header, so any machine that can reach the port
+                // (LAN, VPN adapter) could drive the endpoint by sending "Host: localhost". IP-bound prefixes
+                // ignore the Host header, so http://localhost:38451/mcp clients still work over 127.0.0.1/[::1].
+                var l = TryStartListener(candidate, $"http://127.0.0.1:{candidate}/", $"http://[::1]:{candidate}/")
+                        ?? TryStartListener(candidate, $"http://127.0.0.1:{candidate}/");
+                if (l == null) continue;
+
+                listener = l;
+                Port = candidate;
+                listenTask = Task.Run(() => ListenLoopAsync(l, cts.Token));
+                return true;
             }
 
             return false;
         }
 
-        private async Task ListenLoopAsync()
+        private static HttpListener TryStartListener(int port, params string[] prefixes)
         {
-            while (!cts.IsCancellationRequested && listener != null && listener.IsListening)
+            var l = new HttpListener();
+            try
+            {
+                foreach (var p in prefixes) l.Prefixes.Add(p);
+                l.Start();
+                return l;
+            }
+            catch
+            {
+                try { l.Close(); } catch { }
+                return null;
+            }
+        }
+
+        private async Task ListenLoopAsync(HttpListener l, CancellationToken ct)
+        {
+            var consecutiveErrors = 0;
+            while (!ct.IsCancellationRequested && !disposed && l.IsListening)
             {
                 HttpListenerContext ctx;
                 try
                 {
-                    ctx = await listener.GetContextAsync().ConfigureAwait(false);
+                    ctx = await l.GetContextAsync().ConfigureAwait(false);
+                    consecutiveErrors = 0;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break; // listener closed (Dispose)
+                }
+                catch (Exception) when (!ct.IsCancellationRequested && !disposed && l.IsListening)
+                {
+                    // Transient HTTP.sys failures (client reset mid-handshake, ERROR_NETNAME_DELETED, ...) used to
+                    // `break` here, silently killing the accept loop while IsRunning still reported true.
+                    consecutiveErrors++;
+                    try { await Task.Delay(Math.Min(1000, 25 * consecutiveErrors), ct).ConfigureAwait(false); } catch { break; }
+                    continue;
                 }
                 catch
                 {
                     break;
                 }
 
-                _ = Task.Run(() => HandleContextAsync(ctx, cts.Token));
+                _ = Task.Run(() => HandleContextAsync(ctx, ct));
             }
+        }
+
+        private static bool IsAllowedOrigin(string origin)
+        {
+            // Browsers attach Origin to cross-site requests. Any web page could otherwise drive the local MCP
+            // endpoint (DNS rebinding / CSRF with text/plain bodies). Non-browser MCP clients send no Origin.
+            if (string.IsNullOrWhiteSpace(origin) || origin == "null") return string.IsNullOrWhiteSpace(origin);
+            if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri)) return false;
+            return uri.IsLoopback || string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool IsAllowedHost(string host)
+        {
+            // Defence in depth against DNS rebinding: a rebound name (evil.example -> 127.0.0.1) still carries
+            // its own Host header. Non-browser MCP clients always use a loopback spelling.
+            if (string.IsNullOrWhiteSpace(host)) return true; // HTTP/1.0 clients may omit Host
+            host = host.Trim();
+            string name;
+            if (host.StartsWith("[", StringComparison.Ordinal))
+            {
+                var end = host.IndexOf(']');
+                if (end < 0) return false;
+                name = host.Substring(1, end - 1);
+            }
+            else
+            {
+                var colon = host.LastIndexOf(':');
+                name = colon >= 0 ? host.Substring(0, colon) : host;
+            }
+            if (string.Equals(name, "localhost", StringComparison.OrdinalIgnoreCase)) return true;
+            return IPAddress.TryParse(name, out var ip) && IPAddress.IsLoopback(ip);
         }
 
         private async Task HandleContextAsync(HttpListenerContext ctx, CancellationToken ct)
@@ -87,6 +146,18 @@ namespace CodeWalker.AI.Mcp
             var resp = ctx.Response;
             try
             {
+                if (req.RemoteEndPoint == null || !IPAddress.IsLoopback(req.RemoteEndPoint.Address) || !IsAllowedHost(req.Headers["Host"]))
+                {
+                    await WriteJsonAsync(resp, 403, "{\"error\":\"Forbidden. The RPF Walker MCP endpoint only accepts loopback clients (Host 127.0.0.1, localhost or [::1]).\"}").ConfigureAwait(false);
+                    return;
+                }
+
+                if (!IsAllowedOrigin(req.Headers["Origin"]))
+                {
+                    await WriteJsonAsync(resp, 403, "{\"error\":\"Forbidden origin. The RPF Walker MCP endpoint only accepts local (non-browser or loopback-origin) clients.\"}").ConfigureAwait(false);
+                    return;
+                }
+
                 var path = (req.Url?.AbsolutePath ?? "/").TrimEnd('/');
                 if (string.IsNullOrEmpty(path)) path = "/";
 
@@ -140,7 +211,7 @@ namespace CodeWalker.AI.Mcp
             }
             catch (OperationCanceledException)
             {
-                try { resp.StatusCode = 499; resp.Close(); } catch { }
+                try { resp.StatusCode = 503; resp.Close(); } catch { }
             }
             catch (Exception ex)
             {
@@ -182,8 +253,12 @@ namespace CodeWalker.AI.Mcp
             if (disposed) return;
             disposed = true;
             try { cts.Cancel(); } catch { }
-            try { listener?.Stop(); listener?.Close(); } catch { }
-            try { cts.Dispose(); } catch { }
+            try { listener?.Stop(); } catch { }
+            try { listener?.Close(); } catch { }
+            // Give the accept loop a moment to observe the close so the port is released before the
+            // process (or a restarted runtime) tries to bind it again. The CTS is intentionally not
+            // disposed: in-flight request handlers still hold its token.
+            try { listenTask?.Wait(TimeSpan.FromSeconds(2)); } catch { }
         }
     }
 }

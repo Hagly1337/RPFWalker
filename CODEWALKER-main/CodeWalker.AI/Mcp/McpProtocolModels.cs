@@ -90,6 +90,10 @@ namespace CodeWalker.AI.Mcp
         [JsonIgnore]
         public ToolAccessLevel AccessLevel { get; init; } = ToolAccessLevel.ReadOnly;
 
+        /// <summary>Per-tool execution timeout; 0 = engine default (see McpServerEngine.GetEffectiveTimeoutSeconds).</summary>
+        [JsonIgnore]
+        public int TimeoutSeconds { get; init; }
+
         [JsonIgnore]
         public Func<JsonElement, CancellationToken, Task<object>> Handler { get; init; }
     }
@@ -252,9 +256,47 @@ namespace CodeWalker.AI.Mcp
         {
             if (args.ValueKind != JsonValueKind.Object) return defaultValue;
             if (!args.TryGetProperty(name, out var prop)) return defaultValue;
-            if (prop.ValueKind == JsonValueKind.True) return true;
-            if (prop.ValueKind == JsonValueKind.False) return false;
-            return defaultValue;
+            return TryParseBool(prop, out var value) ? value : defaultValue;
+        }
+
+        /// <summary>
+        /// Strict boolean for consequential flags (e.g. approve): some LLM clients send "true" as a string, which
+        /// used to be read as the default (false) and silently REJECTED the user's plan.
+        /// </summary>
+        public static bool RequireBool(JsonElement args, string name)
+        {
+            if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty(name, out var prop) && TryParseBool(prop, out var value))
+                return value;
+            throw new ArgumentException($"Argument '{name}' must be a boolean (true/false).");
+        }
+
+        private static bool TryParseBool(JsonElement prop, out bool value)
+        {
+            switch (prop.ValueKind)
+            {
+                case JsonValueKind.True:
+                    value = true;
+                    return true;
+                case JsonValueKind.False:
+                    value = false;
+                    return true;
+                case JsonValueKind.Number when prop.TryGetInt32(out var n) && (n == 0 || n == 1):
+                    value = n == 1;
+                    return true;
+                case JsonValueKind.String:
+                    switch ((prop.GetString() ?? string.Empty).Trim().ToLowerInvariant())
+                    {
+                        case "true": case "1": case "yes":
+                            value = true;
+                            return true;
+                        case "false": case "0": case "no":
+                            value = false;
+                            return true;
+                    }
+                    break;
+            }
+            value = false;
+            return false;
         }
     }
 }

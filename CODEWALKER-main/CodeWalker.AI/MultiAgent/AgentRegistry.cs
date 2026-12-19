@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
+using CodeWalker.AI.Mcp;
 
 namespace CodeWalker.AI.MultiAgent
 {
@@ -112,7 +113,7 @@ namespace CodeWalker.AI.MultiAgent
 
             await slot.ConcurrencyGate.WaitAsync(callerCt).ConfigureAwait(false);
             var linked = CancellationTokenSource.CreateLinkedTokenSource(callerCt);
-            linked.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(slot.Definition.TimeoutSeconds, 10, 600)));
+            linked.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(slot.Definition.TimeoutSeconds, 10, McpServerEngine.LongRunningToolTimeoutSeconds)));
             slot.RunningCts[taskId] = linked;
 
             lock (slot.StatsLock)
@@ -253,7 +254,7 @@ namespace CodeWalker.AI.MultiAgent
                 },
                 AllowedResources = new List<string> { "rpfwalker://archives/active", "rpfwalker://application/status" },
                 RequiredContextLayers = new List<string> { "GLOBAL", "ARCHIVE", "TASK", "MEMORY" },
-                TimeoutSeconds = 60,
+                TimeoutSeconds = 1800, // may run archive backup / mods copy on 2+ GB archives
                 MaxToolCalls = 8,
                 TokenBudget = 16000,
                 AllowWriteTools = false,
@@ -358,7 +359,7 @@ namespace CodeWalker.AI.MultiAgent
                 },
                 AllowedResources = new List<string> { "rpfwalker://archives/active", "rpfwalker://diagnostics/recent" },
                 RequiredContextLayers = new List<string> { "GLOBAL", "ARCHIVE", "TASK", "MEMORY" },
-                TimeoutSeconds = 90,
+                TimeoutSeconds = 1800, // backup + repair + ArchiveFix + validation of 2+ GB archives
                 MaxToolCalls = 8,
                 TokenBudget = 16000,
                 AllowWriteTools = true, // Still gated by security.ReadOnlyMode + explicit Confirmed plan!

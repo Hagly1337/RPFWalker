@@ -6,6 +6,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -223,10 +224,14 @@ namespace CodeWalker.AI.Services
         {
             var diag = await DiagnoseAsync(archivePath, ct).ConfigureAwait(false);
             var action = (repairAction ?? "auto").Trim().ToLowerInvariant();
+            if (action is not ("auto" or "archive_fix" or "defrag"))
+                throw new ArgumentException($"Unsupported repair_action '{repairAction}'. Use auto, archive_fix or defrag (archive_convert_encryption converts OPEN/NG).");
+            // Defrag rewrites every nested header, which CodeWalker can only do for OPEN/NONE tables.
+            var allOpen = diag.HeaderEncryption == "OPEN" && diag.OpenNestedRpfCount == diag.NestedRpfCount;
             if (action == "auto")
             {
                 if (diag.NeedsArchiveFix && diag.ArchiveFixAvailable) action = "archive_fix";
-                else if (diag.ReclaimableFragmentationBytes > 512 * 1024 && diag.HeaderEncryption == "OPEN") action = "defrag";
+                else if (diag.ReclaimableFragmentationBytes > 512 * 1024 && allOpen) action = "defrag";
                 else action = "none";
             }
 
@@ -250,12 +255,14 @@ namespace CodeWalker.AI.Services
             }
             else if (action == "defrag")
             {
-                preview.SafeToExecute = diag.Exists && diag.StructureReadable && diag.HeaderEncryption == "OPEN";
+                preview.SafeToExecute = diag.Exists && diag.StructureReadable && allOpen;
                 preview.Steps.Add("1. Create durable SHA-256 verified backup of the archive.");
                 preview.Steps.Add("2. Run CodeWalker RpfFile.Defragment(rpf, recursive: true).");
                 preview.Steps.Add("3. Reopen and verify archive readability and size reduction.");
                 if (diag.HeaderEncryption != "OPEN")
                     preview.Risks.Add($"Archive encryption is {diag.HeaderEncryption}; CodeWalker in-place defrag requires an OPEN archive.");
+                if (diag.OpenNestedRpfCount != diag.NestedRpfCount)
+                    preview.Risks.Add($"{diag.NestedRpfCount - diag.OpenNestedRpfCount} nested archive(s) are not OPEN; defrag would fail. Convert to OPEN first (archive_convert_encryption target=OPEN).");
             }
             else
             {
@@ -274,6 +281,13 @@ namespace CodeWalker.AI.Services
             var preview = await PreviewRepairAsync(archivePath, repairAction, ct).ConfigureAwait(false);
             if (preview.ProposedAction == "none")
                 throw new InvalidOperationException(preview.Notes);
+            if (!preview.SafeToExecute)
+            {
+                // Registering an unsafe plan only led to a full backup + restore cycle after the user approved it.
+                throw new InvalidOperationException(
+                    $"Repair '{preview.ProposedAction}' cannot run safely on this archive: " +
+                    (preview.Risks.Count > 0 ? string.Join("; ", preview.Risks) : "preconditions not met."));
+            }
 
             var plan = new PendingOperationPlan
             {
@@ -311,6 +325,8 @@ namespace CodeWalker.AI.Services
 
             if (target == "NG" && !CheckArchiveFixAvailable())
                 throw new InvalidOperationException("Native ArchiveFix (rpf_native.dll + Cryptokeys tables) is not available for NG re-encryption.");
+            if (target == "NG" && !recursive)
+                throw new ArgumentException("NG conversion via NativeArchiveFix is always recursive (every nested OPEN archive is re-encrypted); pass recursive=true.");
 
             var action = target == "OPEN" ? "convert_open" : "convert_ng";
             var diag = await DiagnoseAsync(fullPath, ct).ConfigureAwait(false);
@@ -358,19 +374,50 @@ namespace CodeWalker.AI.Services
             var action = primaryChange?.Action ?? "archive_fix";
             var recursive = !string.Equals(primaryChange?.NewName, "single", StringComparison.OrdinalIgnoreCase);
 
+            if (action is not ("archive_fix" or "convert_ng" or "convert_open" or "defrag"))
+                throw new NotSupportedException("Unsupported repair action: " + action);
+
+            if ((action is "archive_fix" or "convert_ng") && !CheckArchiveFixAvailable())
+                throw new InvalidOperationException("Native ArchiveFix (rpf_native.dll + Cryptokeys tables) is not available.");
+
             using (await workspace.WriteCoordinator.AcquireWriteLockAsync(plan.ArchivePath, ct).ConfigureAwait(false))
             {
+                if (plan.Status != ConfirmationStatus.Approved)
+                    throw new InvalidOperationException($"Repair plan '{planId}' is '{plan.Status}' (it was executed concurrently).");
+
+                // Read-only preflight before the (multi-GB) backup.
+                HashSet<string> preexistingUnreadable;
+                try
+                {
+                    preexistingUnreadable = await Task.Run(() =>
+                    {
+                        RpfKeyInitializer.EnsureLoaded(workspace.GtaPath, workspace.GtaGen9, out _, out _);
+                        var scan = RpfWorkspaceService.LoadAndScanRpf(plan.ArchivePath, ct);
+                        if (action == "defrag" && !RpfFile.IsValidEncryption(scan, recursive: true))
+                            throw new InvalidOperationException($"Archive '{plan.ArchivePath}' (or a nested archive) is not OPEN ({scan.Encryption}); convert it to OPEN first (archive_convert_encryption target=OPEN), defrag, then re-encrypt to NG.");
+                        return RpfWorkspaceService.CollectUnreadableArchives(scan);
+                    }, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    confirmations.MarkFailed(plan.PlanId, $"Repair '{action}' preflight failed, nothing was written (archive untouched): {ex.Message}");
+                    throw;
+                }
+
                 var backup = await workspace.CreateBackupAsync(plan.ArchivePath, reason: "repair-" + plan.PlanId, ct: ct).ConfigureAwait(false);
                 plan.BackupPath = backup.BackupFilePath;
                 plan.BackupSha256 = backup.Sha256;
                 plan.BackupCreated = true;
 
+                var mutationStarted = false;
                 try
                 {
                     int? scanned = null, fixedCount = null, alreadyEncrypted = null;
+                    ct.ThrowIfCancellationRequested();
+                    mutationStarted = true;
                     if (action == "archive_fix" || action == "convert_ng")
                     {
-                        var res = await Task.Run(() => NativeArchiveFix.FixCancellable(plan.ArchivePath, ct), ct).ConfigureAwait(false);
+                        var res = await Task.Run(() => RpfWorkspaceService.RunNativeArchiveFix(plan.ArchivePath, ct), ct).ConfigureAwait(false);
                         scanned = res.Scanned;
                         fixedCount = res.Fixed;
                         alreadyEncrypted = res.AlreadyEncrypted;
@@ -396,19 +443,21 @@ namespace CodeWalker.AI.Services
                         {
                             RpfKeyInitializer.EnsureLoaded(workspace.GtaPath, workspace.GtaGen9, out _, out _);
                             var rpf = RpfWorkspaceService.LoadAndScanRpf(plan.ArchivePath, ct);
+                            // Defragment rewrites every (nested) header; CodeWalker can only write OPEN tables here,
+                            // an NG archive would fail half-way with "tables not loaded".
+                            if (!RpfFile.IsValidEncryption(rpf, recursive: true))
+                                throw new InvalidOperationException($"Archive '{plan.ArchivePath}' (or a nested archive) is not OPEN ({rpf.Encryption}); convert it to OPEN first (archive_convert_encryption target=OPEN), defrag, then re-encrypt to NG.");
                             RpfFile.Defragment(rpf, null, recursive: true);
                         }, ct).ConfigureAwait(false);
                     }
-                    else
-                    {
-                        throw new NotSupportedException("Unsupported repair action: " + action);
-                    }
 
                     workspace.CloseArchive(plan.ArchivePath);
-                    var validation = await workspace.ValidateArchiveAsync(plan.ArchivePath, 32, ct).ConfigureAwait(false);
+                    var validation = await workspace.ValidateArchiveAsync(plan.ArchivePath, 32, ct, preexistingUnreadable).ConfigureAwait(false);
                     if (!validation.IsValid)
                     {
-                        await workspace.RestoreBackupAsync(backup.BackupFilePath, plan.ArchivePath, ct).ConfigureAwait(false);
+                        // NOTE: must not call workspace.RestoreBackupAsync here - it takes the same (non re-entrant)
+                        // archive write lock we already hold, which dead-locked the call forever.
+                        await workspace.RestoreBackupNoLockAsync(backup.BackupFilePath, plan.ArchivePath, backup.Sha256, CancellationToken.None).ConfigureAwait(false);
                         var err = "Post-repair validation failed; rolled back from backup: " + string.Join("; ", validation.Errors);
                         confirmations.MarkFailed(plan.PlanId, err);
                         throw new InvalidDataException(err);
@@ -431,45 +480,65 @@ namespace CodeWalker.AI.Services
                 }
                 catch (Exception ex)
                 {
-                    if (plan.Status != ConfirmationStatus.Failed)
+                    if (plan.Status != ConfirmationStatus.Failed && !mutationStarted)
                     {
-                        confirmations.MarkFailed(plan.PlanId, ex.Message);
+                        // Cancelled between backup and the first write: the archive is untouched.
+                        workspace.CloseArchive(plan.ArchivePath);
+                        confirmations.MarkFailed(plan.PlanId, $"Repair '{action}' aborted before any change was written (archive untouched): {ex.Message}");
+                    }
+                    else if (plan.Status != ConfirmationStatus.Failed)
+                    {
+                        // Any failure/cancel after the backup (half-done convert_open/defrag, NativeArchiveFix error)
+                        // must put the original archive back instead of leaving it half-modified.
+                        workspace.CloseArchive(plan.ArchivePath);
+                        try
+                        {
+                            await Task.Run(() => RpfWorkspaceService.RestoreFileFromBackup(backup.BackupFilePath, plan.ArchivePath, backup.Sha256, CancellationToken.None)).ConfigureAwait(false);
+                            confirmations.MarkFailed(plan.PlanId, $"Repair '{action}' failed and was rolled back to backup '{backup.BackupFilePath}': {ex.Message}");
+                        }
+                        catch (Exception rex)
+                        {
+                            var fatal = $"Repair '{action}' failed ({ex.Message}) AND the automatic rollback failed ({rex.Message}). " +
+                                        $"Restore manually from the verified backup '{backup.BackupFilePath}' (SHA-256 {backup.Sha256}).";
+                            confirmations.MarkFailed(plan.PlanId, fatal);
+                            throw new IOException(fatal, new AggregateException(ex, rex));
+                        }
                     }
                     throw;
                 }
             }
         }
 
+        private static int archiveFixAvailableCache; // 0 = unknown, 1 = yes, 2 = no
+
+        /// <summary>
+        /// Same table search as NativeArchiveFix itself (it used to look in fewer folders and blocked working
+        /// setups with tables in archive-fix-cli\ or onyx-rpf-utility\keys\), plus a check that the loaded
+        /// rpf_native.dll actually exports the cancellable ArchiveFix entry point (a stale DLL failed later).
+        /// </summary>
         public static bool CheckArchiveFixAvailable()
         {
-            var relatives = new[]
+            var cached = Volatile.Read(ref archiveFixAvailableCache);
+            if (cached != 0) return cached == 1;
+            var available = false;
+            try
             {
-                "Keys",
-                "keys",
-                Path.Combine("PortableAssets", "gta-v-archive-fix-main", "Cryptokeys"),
-                Path.Combine("CODEWALKER-main", "PortableAssets", "gta-v-archive-fix-main", "Cryptokeys")
-            };
-
-            var hasTables = false;
-            for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
-            {
-                foreach (var rel in relatives)
+                if (NativeArchiveFix.FindDataDirectory() != null)
                 {
-                    var p = Path.Combine(dir.FullName, rel);
-                    if (File.Exists(Path.Combine(p, "gtav_ng_key.dat")) &&
-                        File.Exists(Path.Combine(p, "gtav_hash_lut.dat")) &&
-                        File.Exists(Path.Combine(p, "gtav_ng_encrypt_tables.dat")) &&
-                        File.Exists(Path.Combine(p, "gtav_ng_encrypt_luts.dat")))
+                    var dll = Path.Combine(AppContext.BaseDirectory, "rpf_native.dll");
+                    if (File.Exists(dll) && NativeLibrary.TryLoad(dll, out var handle))
                     {
-                        hasTables = true;
-                        break;
+                        available = NativeLibrary.TryGetExport(handle, "rpf_native_archive_fix_full_cancellable", out _);
                     }
                 }
-                if (hasTables) break;
             }
-
-            if (!hasTables) return false;
-            return File.Exists(Path.Combine(AppContext.BaseDirectory, "rpf_native.dll"));
+            catch
+            {
+                available = false;
+            }
+            // Only cache a positive answer: tables may be copied in while the app runs.
+            if (available) Volatile.Write(ref archiveFixAvailableCache, 1);
+            return available;
         }
     }
 }
